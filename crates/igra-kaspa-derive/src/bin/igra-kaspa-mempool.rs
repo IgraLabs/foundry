@@ -1,3 +1,6 @@
+// Standalone developer tool: prints its output directly to stdout/stderr.
+#![allow(clippy::disallowed_macros)]
+
 use std::str::FromStr;
 
 use clap::Parser;

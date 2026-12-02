@@ -956,7 +956,7 @@ pub fn inspect_exit_wallet_transaction(
             previous_output_index: input.previous_outpoint.index,
             sequence: input.sequence,
             sig_op_count: input.compute_commit.sig_op_count(),
-            compute_budget: input.compute_commit.compute_budget().map(u16::from),
+            compute_budget: input.compute_commit.compute_budget(),
             signature_script_len: input.signature_script.len(),
         })
         .collect();
@@ -1101,7 +1101,7 @@ fn inspect_exit_payload(payload: &[u8]) -> InspectExitPayloadReport {
 
     if payload.len() >= 5 && payload[0] == IGRA_EXIT_PAYLOAD_HEADER {
         let body_len = payload.len() - 1 - 4;
-        if body_len % 32 == 0 {
+        if body_len.is_multiple_of(32) {
             let nonce_offset = payload.len() - 4;
             if let Ok(bytes) = payload[nonce_offset..].try_into() {
                 report.nonce = Some(u32::from_be_bytes(bytes));
@@ -1965,14 +1965,14 @@ fn validate_human_readable_addresses(
         }
     }
 
-    if let Some(change) = input.change.as_ref() {
-        if let Some(address) = change.address.as_deref() {
-            let expected = multisig_change_address(change, &input.multisig, network_prefix)?;
-            if address != expected {
-                bail!(
-                    "change.address does not match derivation_path/multisig: {address} != {expected}"
-                );
-            }
+    if let Some(change) = input.change.as_ref()
+        && let Some(address) = change.address.as_deref()
+    {
+        let expected = multisig_change_address(change, &input.multisig, network_prefix)?;
+        if address != expected {
+            bail!(
+                "change.address does not match derivation_path/multisig: {address} != {expected}"
+            );
         }
     }
 
@@ -2320,11 +2320,11 @@ fn compute_required_compute_budgets(
         );
         let result = vm.execute();
         let used_script_units = vm.used_script_units();
-        if let Err(err) = result {
-            if !allow_template_script_failure || used_script_units == KaspaScriptUnits(0) {
-                return Err(err)
-                    .wrap_err_with(|| format!("failed to execute input {index} signature script"));
-            }
+        if let Err(err) = result
+            && (!allow_template_script_failure || used_script_units == KaspaScriptUnits(0))
+        {
+            return Err(err)
+                .wrap_err_with(|| format!("failed to execute input {index} signature script"));
         }
         let budget = KaspaComputeBudget::checked_covering_script_units(used_script_units)
             .ok_or_else(|| eyre!("input {index} script units exceed Kaspa compute budget range"))?;
@@ -2997,7 +2997,7 @@ fn decode_wallet_hex(wallet_hex: &str) -> Result<Vec<u8>> {
 
 fn decode_fixed_hex(value: &str, field: &str) -> Result<Vec<u8>> {
     let normalized = value.trim().strip_prefix("0x").unwrap_or(value.trim());
-    if normalized.len() % 2 != 0 {
+    if !normalized.len().is_multiple_of(2) {
         bail!("{field} must have an even number of hex characters");
     }
     hex::decode(normalized).wrap_err_with(|| format!("failed to decode {field} hex"))
@@ -3313,8 +3313,7 @@ mod tests {
 
     fn canonical_multisig_receive_derivation_path(address_index: u32) -> String {
         format!(
-            "m/{}/{}/{}",
-            KASPAWALLET_CANONICAL_COSIGNER_INDEX, KASPAWALLET_EXTERNAL_KEYCHAIN, address_index
+            "m/{KASPAWALLET_CANONICAL_COSIGNER_INDEX}/{KASPAWALLET_EXTERNAL_KEYCHAIN}/{address_index}"
         )
     }
 

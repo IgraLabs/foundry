@@ -931,6 +931,6 @@ fn ensure_workspace_bin_built(bin: &str, expected_path: &Path, exe_root: &Path) 
     ENSURED_WORKSPACE_BINS.lock().insert(bin.to_string());
 
     if !expected_path.exists() {
-        panic!("workspace binary `{bin}` still missing at {:?}", expected_path);
+        panic!("workspace binary `{bin}` still missing at {expected_path:?}");
     }
 }

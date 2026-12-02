@@ -171,7 +171,8 @@ pub struct SignExitArgs {
     #[arg(long = "keys-password-file", value_hint = clap::ValueHint::FilePath, requires = "keys_file")]
     pub keys_password_file: Option<PathBuf>,
 
-    /// Go kaspawallet keys.json password in cleartext. Prefer the hidden prompt or --keys-password-file.
+    /// Go kaspawallet keys.json password in cleartext. Prefer the hidden prompt or
+    /// --keys-password-file.
     #[arg(
         long = "unsafe-keys-password",
         env = "KASPAWALLET_KEYS_PASSWORD",
@@ -179,7 +180,8 @@ pub struct SignExitArgs {
     )]
     pub unsafe_keys_password: Option<String>,
 
-    /// Drop existing PST signatures before signing. Use to recover from signatures made by the wrong signer.
+    /// Drop existing PST signatures before signing. Use to recover from signatures made by the
+    /// wrong signer.
     #[arg(long)]
     pub clear_existing_signatures: bool,
 

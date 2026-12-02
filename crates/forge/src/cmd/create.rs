@@ -351,14 +351,14 @@ impl CreateArgs {
 
             let priority_fee = if let Some(priority_fee) = self.tx.priority_gas_price {
                 let value = priority_fee.to();
-                if let Some(floor) = floor {
-                    if value < floor {
-                        eyre::bail!(
-                            "IGRA requires maxPriorityFeePerGas >= eth_gasPrice ({} < {}); set --priority-gas-price accordingly",
-                            value,
-                            floor
-                        );
-                    }
+                if let Some(floor) = floor
+                    && value < floor
+                {
+                    eyre::bail!(
+                        "IGRA requires maxPriorityFeePerGas >= eth_gasPrice ({} < {}); set --priority-gas-price accordingly",
+                        value,
+                        floor
+                    );
                 }
                 value
             } else {
@@ -370,14 +370,14 @@ impl CreateArgs {
             };
             let max_fee = if let Some(max_fee) = self.tx.gas_price {
                 let value = max_fee.to();
-                if let Some(floor) = floor {
-                    if value < floor {
-                        eyre::bail!(
-                            "IGRA requires maxFeePerGas >= eth_gasPrice ({} < {}); set --gas-price accordingly",
-                            value,
-                            floor
-                        );
-                    }
+                if let Some(floor) = floor
+                    && value < floor
+                {
+                    eyre::bail!(
+                        "IGRA requires maxFeePerGas >= eth_gasPrice ({} < {}); set --gas-price accordingly",
+                        value,
+                        floor
+                    );
                 }
                 value
             } else {

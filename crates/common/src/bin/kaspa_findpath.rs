@@ -1,3 +1,6 @@
+// Standalone developer tool: prints its output directly to stdout/stderr.
+#![allow(clippy::disallowed_macros)]
+
 use kaspa_addresses::{Address, Prefix, Version};
 use kaspa_bip32::{ChildNumber, ExtendedPrivateKey, Language, Mnemonic, secp256k1::SecretKey};
 

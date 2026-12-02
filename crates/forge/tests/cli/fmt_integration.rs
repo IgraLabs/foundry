@@ -7,9 +7,9 @@ macro_rules! fmt_test {
         #[test]
         fn $name() {
             if std::env::var("FOUNDRY_RUN_EXT_INTEGRATION_TESTS").is_err() {
-                eprintln!(
-                    "skipping external integration test {} (set FOUNDRY_RUN_EXT_INTEGRATION_TESTS=1 to enable)",
-                    stringify!($name)
+                let _ = ::std::io::Write::write_fmt(
+                    &mut ::std::io::stderr(),
+                    format_args!("skipping external integration test {} (set FOUNDRY_RUN_EXT_INTEGRATION_TESTS=1 to enable)\n", stringify!($name)),
                 );
                 return;
             }

@@ -13,6 +13,14 @@ extend-exclude = [
     "**/test/**",
     "**/*_test.*",
     "**/*_tests.*",
+    # Raw Kaspa explorer captures (transaction ids, hashes); not prose.
+    "docs/dev/igra-entry-bridge-kaspa-explorer-audit-*.md",
+]
+
+[default]
+extend-ignore-re = [
+    # Base58 kaspawallet extended keys (kpub/kprv) in IGRA test vectors.
+    "k(pub|prv)[1-9A-HJ-NP-Za-km-z]{100,}",
 ]
 
 [default.extend-words]
@@ -23,3 +31,5 @@ froms = "froms"
 strat = "strat"
 ba = "ba"
 consts = "consts"
+# Kaspa DAA (difficulty adjustment algorithm) score.
+daa = "daa"
