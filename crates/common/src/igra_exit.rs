@@ -55,6 +55,11 @@ use std::{str::FromStr, time::Duration};
 pub const IGRA_PROTOCOL_VERSION: u8 = 0x9;
 pub const IGRA_EXIT_TX_TYPE_ID: u8 = 0x3;
 pub const IGRA_EXIT_PAYLOAD_HEADER: u8 = (IGRA_PROTOCOL_VERSION << 4) | IGRA_EXIT_TX_TYPE_ID;
+pub const IGRA_ENTRY_TX_TYPE_ID: u8 = 0x2;
+pub const IGRA_ENTRY_PAYLOAD_HEADER: u8 = (IGRA_PROTOCOL_VERSION << 4) | IGRA_ENTRY_TX_TYPE_ID;
+/// Minimum entry amount from the transaction protocol spec: the KAS locking output must carry at
+/// least 1 KAS.
+pub const IGRA_ENTRY_MINIMUM_SOMPI: u64 = 100_000_000;
 pub const KAS_LOCKING_SCRIPT_HEX: &str =
     "aa205933185b78c71f0833770ca4aa6b62423af00d0efc2832025a23999543f220f787";
 const KASPAWALLET_CANONICAL_COSIGNER_INDEX: u32 = 0;
@@ -68,6 +73,29 @@ const KASPAWALLET_MULTISIG_MASTER_DERIVATION_PATH: &str = "m/45'/111111'/0'";
 const SUPPORTED_UNSIGNED_EXIT_SCHEMAS: &[&str] =
     &["igra.exit.unsigned.v1", "igra.exit.unsigned.v2"];
 const CURRENT_UNSIGNED_EXIT_SCHEMA: &str = "igra.exit.unsigned.v2";
+const SUPPORTED_UNSIGNED_ENTRY_SCHEMAS: &[&str] = &["igra.entry.unsigned.v1"];
+const CURRENT_UNSIGNED_ENTRY_SCHEMA: &str = "igra.entry.unsigned.v1";
+const IGRA_ENTRY_RECIPIENT_LEN: usize = 20;
+const IGRA_ENTRY_L2DATA_LEN: usize = IGRA_ENTRY_RECIPIENT_LEN + 8;
+
+/// Which IGRA L1 transaction a manifest describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IgraTxKind {
+    /// Exit: spends the IGRA KAS locking script and pays L1 recipients (header 0x93).
+    Exit,
+    /// Entry: deposits KAS from another multisig address of the same key tree into the IGRA KAS
+    /// locking script and credits an L2 recipient (header 0x92).
+    Entry,
+}
+
+/// How strictly `verify_inputs` pins the script of each spent UTXO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputScriptPolicy {
+    /// Every input must be the IGRA KAS locking script (exits).
+    IgraKasLockingScript,
+    /// Every input must match the manifest script, which manifest validation already pinned.
+    ManifestScript,
+}
 
 #[derive(Clone, Debug)]
 pub struct BuildExitOptions {
@@ -90,7 +118,11 @@ pub struct VerifyExitOptions {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BuildExitInput {
     pub locking_utxos: Vec<LockingUtxo>,
+    #[serde(default)]
     pub exits: Vec<ExitRequest>,
+    /// IGRA entry request. Set only for entry transactions, which carry no exits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<ChangeOutput>,
     pub fee_sompi: u64,
@@ -139,6 +171,22 @@ pub struct ExitRequest {
     pub amount_kas: Option<String>,
 }
 
+/// IGRA entry request: deposit `amount_sompi` into the IGRA KAS locking script and credit it to
+/// `recipient` on L2.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EntryRequest {
+    /// L2 recipient, a 0x-prefixed 20-byte address. Mixed-case input must carry a valid EIP-55
+    /// checksum; manifests store the checksummed form.
+    pub recipient: String,
+    pub amount_sompi: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_kas_amount",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amount_kas: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChangeOutput {
     pub derivation_path: String,
@@ -167,7 +215,10 @@ pub struct UnsignedExitManifest {
     pub network: String,
     pub protocol: ExitProtocolManifest,
     pub locking_utxos: Vec<LockingUtxo>,
+    #[serde(default)]
     pub exits: Vec<ExitRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<ChangeOutput>,
     pub fee_sompi: u64,
@@ -291,6 +342,10 @@ pub struct InspectExitPayloadReport {
     pub nonce: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub message_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_amount_sompi: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -494,13 +549,47 @@ pub fn build_unsigned_exit(
     input: BuildExitInput,
     options: BuildExitOptions,
 ) -> Result<BuildExitOutput> {
-    let mut input = input;
-    validate_build_input(&input, options.allow_non_igra_lock_script_for_testing)?;
-    input.multisig.extended_public_keys.sort();
+    build_unsigned_igra_transaction(input, options, IgraTxKind::Exit)
+}
 
+/// Build an unsigned IGRA entry (payload header 0x92).
+///
+/// The entry spends UTXOs of ONE multisig address of the configured key tree (any kaspawallet
+/// path `m/<cosigner>/<keychain>/<index>`), creates the KAS locking output first, as the
+/// transaction protocol requires, and returns any change to the same source address. Spending the
+/// IGRA KAS locking script itself is refused: an entry must bring KAS in from outside the bridge.
+pub fn build_unsigned_entry(
+    input: BuildExitInput,
+    options: BuildExitOptions,
+) -> Result<BuildExitOutput> {
+    if options.allow_non_igra_lock_script_for_testing {
+        bail!("allow_non_igra_lock_script_for_testing does not apply to IGRA entries");
+    }
+    build_unsigned_igra_transaction(input, options, IgraTxKind::Entry)
+}
+
+fn build_unsigned_igra_transaction(
+    input: BuildExitInput,
+    options: BuildExitOptions,
+    kind: IgraTxKind,
+) -> Result<BuildExitOutput> {
+    let mut input = input;
     let network_prefix = parse_network_prefix(&options.network)?;
-    validate_human_readable_addresses(&input, network_prefix)?;
-    enrich_human_readable_fields(&mut input, network_prefix)?;
+    match kind {
+        IgraTxKind::Exit => {
+            validate_build_input(&input, options.allow_non_igra_lock_script_for_testing)?;
+            input.multisig.extended_public_keys.sort();
+            validate_human_readable_addresses(&input, network_prefix)?;
+            enrich_human_readable_fields(&mut input, network_prefix)?;
+        }
+        IgraTxKind::Entry => {
+            // Sort first: entry validation derives the source script from the key order.
+            input.multisig.extended_public_keys.sort();
+            validate_build_entry_input(&input)?;
+            validate_entry_human_readable_addresses(&input, network_prefix)?;
+            enrich_entry_human_readable_fields(&mut input, network_prefix)?;
+        }
+    }
     let tx_id_prefix = decode_fixed_hex(&options.tx_id_prefix, "tx-id prefix")?;
     if tx_id_prefix.is_empty() {
         bail!("tx-id prefix cannot be empty");
@@ -513,9 +602,34 @@ pub fn build_unsigned_exit(
     let subnetwork_id_hex = prefixed_hex(subnetwork_id.as_ref());
     let tx_version = kaspa_tx_version_for_subnetwork_id(&subnetwork_id);
 
-    let payload_l2data = exit_l2data(&input.exits)?;
-    let outputs =
-        transaction_outputs(&input.exits, input.change.as_ref(), &input.multisig, network_prefix)?;
+    let (schema, tx_type_id, payload_header, payload_l2data, outputs) = match kind {
+        IgraTxKind::Exit => (
+            CURRENT_UNSIGNED_EXIT_SCHEMA,
+            IGRA_EXIT_TX_TYPE_ID,
+            IGRA_EXIT_PAYLOAD_HEADER,
+            exit_l2data(&input.exits)?,
+            transaction_outputs(
+                &input.exits,
+                input.change.as_ref(),
+                &input.multisig,
+                network_prefix,
+            )?,
+        ),
+        IgraTxKind::Entry => {
+            if tx_version != KASPA_TX_VERSION_TOCCATA {
+                bail!("IGRA entries must use an IGRA lane subnetwork");
+            }
+            let entry =
+                input.entry.as_ref().ok_or_else(|| eyre!("an entry request is required"))?;
+            (
+                CURRENT_UNSIGNED_ENTRY_SCHEMA,
+                IGRA_ENTRY_TX_TYPE_ID,
+                IGRA_ENTRY_PAYLOAD_HEADER,
+                entry_l2data(entry)?,
+                entry_transaction_outputs(entry, input.change.as_ref(), &input.multisig)?,
+            )
+        }
+    };
     let total_output_sompi = outputs.iter().map(|output| output.value).sum::<u64>();
     let total_input_sompi = input.locking_utxos.iter().map(|utxo| utxo.amount_sompi).sum::<u64>();
     let required = total_output_sompi
@@ -542,7 +656,7 @@ pub fn build_unsigned_exit(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let payload = build_payload_with_nonce(IGRA_EXIT_PAYLOAD_HEADER, &payload_l2data, 0);
+    let payload = build_payload_with_nonce(payload_header, &payload_l2data, 0);
     let mut tx = KaspaTransaction::new(tx_version, inputs, outputs, 0, subnetwork_id, 0, payload);
     apply_unsigned_exit_compute_budgets(&mut tx, &input, &options.network)?;
     let mass = calculate_mass_preflight(&tx, &input, &options.network)?;
@@ -563,12 +677,12 @@ pub fn build_unsigned_exit(
     let kaspa_tx_id = tx.id().to_string();
 
     let manifest = UnsignedExitManifest {
-        schema: CURRENT_UNSIGNED_EXIT_SCHEMA.to_string(),
+        schema: schema.to_string(),
         network: options.network,
         protocol: ExitProtocolManifest {
             version: IGRA_PROTOCOL_VERSION,
-            tx_type_id: IGRA_EXIT_TX_TYPE_ID,
-            payload_header: prefixed_hex(&[IGRA_EXIT_PAYLOAD_HEADER]),
+            tx_type_id,
+            payload_header: prefixed_hex(&[payload_header]),
             tx_id_prefix: prefixed_hex(&tx_id_prefix),
             lane_id: Some(lane_id),
             subnetwork_id: Some(subnetwork_id_hex),
@@ -578,6 +692,7 @@ pub fn build_unsigned_exit(
         },
         locking_utxos: input.locking_utxos,
         exits: input.exits,
+        entry: input.entry,
         change: input.change,
         fee_sompi: input.fee_sompi,
         fee_kas: input.fee_kas,
@@ -604,31 +719,58 @@ pub fn verify_unsigned_exit(
     wallet_hex: &str,
     options: VerifyExitOptions,
 ) -> Result<VerifyExitReport> {
-    if !SUPPORTED_UNSIGNED_EXIT_SCHEMAS.contains(&manifest.schema.as_str()) {
-        bail!("unsupported manifest schema: {}", manifest.schema);
+    verify_unsigned_igra_transaction(manifest, wallet_hex, options, IgraTxKind::Exit)
+}
+
+/// Verify an unsigned or partially signed IGRA entry against its manifest: source inputs, the
+/// first output (KAS locking script, payload amount), change back to the source, the 0x92 payload,
+/// the txid prefix, mass, and any signatures present.
+pub fn verify_unsigned_entry(
+    manifest: &UnsignedExitManifest,
+    wallet_hex: &str,
+    options: VerifyExitOptions,
+) -> Result<VerifyExitReport> {
+    if options.allow_non_igra_lock_script_for_testing {
+        bail!("allow_non_igra_lock_script_for_testing does not apply to IGRA entries");
     }
-    validate_build_input(
-        &BuildExitInput {
-            locking_utxos: manifest.locking_utxos.clone(),
-            exits: manifest.exits.clone(),
-            change: manifest.change.clone(),
-            fee_sompi: manifest.fee_sompi,
-            fee_kas: manifest.fee_kas.clone(),
-            multisig: manifest.multisig.clone(),
-        },
-        options.allow_non_igra_lock_script_for_testing,
-    )?;
-    validate_human_readable_addresses(
-        &BuildExitInput {
-            locking_utxos: manifest.locking_utxos.clone(),
-            exits: manifest.exits.clone(),
-            change: manifest.change.clone(),
-            fee_sompi: manifest.fee_sompi,
-            fee_kas: manifest.fee_kas.clone(),
-            multisig: manifest.multisig.clone(),
-        },
-        parse_network_prefix(&manifest.network)?,
-    )?;
+    verify_unsigned_igra_transaction(manifest, wallet_hex, options, IgraTxKind::Entry)
+}
+
+fn verify_unsigned_igra_transaction(
+    manifest: &UnsignedExitManifest,
+    wallet_hex: &str,
+    options: VerifyExitOptions,
+    kind: IgraTxKind,
+) -> Result<VerifyExitReport> {
+    let manifest_input = build_input_from_manifest(manifest);
+    match kind {
+        IgraTxKind::Exit => {
+            if !SUPPORTED_UNSIGNED_EXIT_SCHEMAS.contains(&manifest.schema.as_str()) {
+                bail!("unsupported manifest schema: {}", manifest.schema);
+            }
+            validate_build_input(&manifest_input, options.allow_non_igra_lock_script_for_testing)?;
+            validate_human_readable_addresses(
+                &manifest_input,
+                parse_network_prefix(&manifest.network)?,
+            )?;
+        }
+        IgraTxKind::Entry => {
+            if !SUPPORTED_UNSIGNED_ENTRY_SCHEMAS.contains(&manifest.schema.as_str()) {
+                bail!("unsupported entry manifest schema: {}", manifest.schema);
+            }
+            if manifest.protocol.version != IGRA_PROTOCOL_VERSION
+                || manifest.protocol.tx_type_id != IGRA_ENTRY_TX_TYPE_ID
+                || manifest.protocol.payload_header != prefixed_hex(&[IGRA_ENTRY_PAYLOAD_HEADER])
+            {
+                bail!("entry manifest protocol must be IGRA version 0x9, tx type 0x2, header 0x92");
+            }
+            validate_build_entry_input(&manifest_input)?;
+            validate_entry_human_readable_addresses(
+                &manifest_input,
+                parse_network_prefix(&manifest.network)?,
+            )?;
+        }
+    }
     validate_amount_kas_field(
         manifest.total_input_kas.as_deref(),
         manifest.total_input_sompi,
@@ -677,7 +819,11 @@ pub fn verify_unsigned_exit(
     if tx.inputs.len() != manifest.locking_utxos.len() {
         bail!("input count mismatch");
     }
-    let expected_output_count = manifest.exits.len() + usize::from(manifest.change.is_some());
+    let primary_output_count = match kind {
+        IgraTxKind::Exit => manifest.exits.len(),
+        IgraTxKind::Entry => 1,
+    };
+    let expected_output_count = primary_output_count + usize::from(manifest.change.is_some());
     if tx.outputs.len() != expected_output_count {
         bail!("output count mismatch");
     }
@@ -708,7 +854,13 @@ pub fn verify_unsigned_exit(
         bail!("kaspa txid does not match required IGRA prefix {}", manifest.protocol.tx_id_prefix);
     }
 
-    let nonce = verify_payload(&tx.payload, &manifest.exits)?;
+    let nonce = match kind {
+        IgraTxKind::Exit => verify_payload(&tx.payload, &manifest.exits)?,
+        IgraTxKind::Entry => verify_entry_payload(
+            &tx.payload,
+            manifest.entry.as_ref().ok_or_else(|| eyre!("manifest entry is missing"))?,
+        )?,
+    };
     if nonce != manifest.protocol.nonce {
         bail!("payload nonce mismatch: manifest={}, actual={nonce}", manifest.protocol.nonce);
     }
@@ -716,14 +868,17 @@ pub fn verify_unsigned_exit(
         bail!("payload hex mismatch");
     }
 
-    verify_inputs(
-        &tx,
-        &pst,
-        manifest,
-        options.allow_signatures,
-        options.allow_non_igra_lock_script_for_testing,
-    )?;
-    verify_outputs(&tx, manifest)?;
+    let input_script_policy = match kind {
+        IgraTxKind::Exit if !options.allow_non_igra_lock_script_for_testing => {
+            InputScriptPolicy::IgraKasLockingScript
+        }
+        IgraTxKind::Exit | IgraTxKind::Entry => InputScriptPolicy::ManifestScript,
+    };
+    verify_inputs(&tx, &pst, manifest, options.allow_signatures, input_script_policy)?;
+    match kind {
+        IgraTxKind::Exit => verify_outputs(&tx, manifest)?,
+        IgraTxKind::Entry => verify_entry_outputs(&tx, manifest)?,
+    }
 
     let signed_inputs = pst
         .partially_signed_inputs
@@ -801,7 +956,7 @@ pub fn inspect_exit_wallet_transaction(
             previous_output_index: input.previous_outpoint.index,
             sequence: input.sequence,
             sig_op_count: input.compute_commit.sig_op_count(),
-            compute_budget: input.compute_commit.compute_budget().map(u16::from),
+            compute_budget: input.compute_commit.compute_budget(),
             signature_script_len: input.signature_script.len(),
         })
         .collect();
@@ -925,11 +1080,28 @@ fn inspect_exit_payload(payload: &[u8]) -> InspectExitPayloadReport {
         header: payload.first().map(|header| prefixed_hex(&[*header])),
         nonce: None,
         message_ids: Vec::new(),
+        entry_recipient: None,
+        entry_amount_sompi: None,
     };
+
+    if payload.len() == 1 + IGRA_ENTRY_L2DATA_LEN + 4 && payload[0] == IGRA_ENTRY_PAYLOAD_HEADER {
+        let recipient_end = 1 + IGRA_ENTRY_RECIPIENT_LEN;
+        let amount_end = 1 + IGRA_ENTRY_L2DATA_LEN;
+        report.entry_recipient = Some(
+            alloy_primitives::Address::from_slice(&payload[1..recipient_end]).to_checksum(None),
+        );
+        if let Ok(amount) = payload[recipient_end..amount_end].try_into() {
+            report.entry_amount_sompi = Some(u64::from_le_bytes(amount));
+        }
+        if let Ok(nonce) = payload[amount_end..].try_into() {
+            report.nonce = Some(u32::from_be_bytes(nonce));
+        }
+        return report;
+    }
 
     if payload.len() >= 5 && payload[0] == IGRA_EXIT_PAYLOAD_HEADER {
         let body_len = payload.len() - 1 - 4;
-        if body_len % 32 == 0 {
+        if body_len.is_multiple_of(32) {
             let nonce_offset = payload.len() - 4;
             if let Ok(bytes) = payload[nonce_offset..].try_into() {
                 report.nonce = Some(u32::from_be_bytes(bytes));
@@ -1031,6 +1203,34 @@ pub fn sign_exit_wallet_transaction(
     wallet_hex: &str,
     options: SignExitOptions,
 ) -> Result<SignExitOutput> {
+    if manifest.entry.is_some() {
+        bail!("this manifest describes an IGRA entry; sign it with sign-entry");
+    }
+    sign_igra_wallet_transaction(manifest, wallet_hex, options, IgraTxKind::Exit)
+}
+
+/// Sign an IGRA entry PST. The signed result must pass `verify_unsigned_entry`, or no signature is
+/// returned.
+pub fn sign_entry_wallet_transaction(
+    manifest: &UnsignedExitManifest,
+    wallet_hex: &str,
+    options: SignExitOptions,
+) -> Result<SignExitOutput> {
+    if options.allow_non_igra_lock_script_for_testing {
+        bail!("allow_non_igra_lock_script_for_testing does not apply to IGRA entries");
+    }
+    if manifest.entry.is_none() {
+        bail!("this manifest is not an IGRA entry manifest; sign exits with sign-exit");
+    }
+    sign_igra_wallet_transaction(manifest, wallet_hex, options, IgraTxKind::Entry)
+}
+
+fn sign_igra_wallet_transaction(
+    manifest: &UnsignedExitManifest,
+    wallet_hex: &str,
+    options: SignExitOptions,
+    kind: IgraTxKind,
+) -> Result<SignExitOutput> {
     if manifest.multisig.ecdsa {
         bail!("sign-exit currently supports Schnorr multisig only, not ECDSA");
     }
@@ -1105,16 +1305,17 @@ pub fn sign_exit_wallet_transaction(
     }
 
     let output_hex = hex::encode(pst.encode_to_vec());
-    let report = verify_unsigned_exit(
-        manifest,
-        &output_hex,
-        VerifyExitOptions {
-            allow_signatures: true,
-            require_fully_signed: false,
-            allow_non_igra_lock_script_for_testing: options.allow_non_igra_lock_script_for_testing,
-        },
-    )
-    .wrap_err("signed PST failed IGRA exit verification")?;
+    let verify_options = VerifyExitOptions {
+        allow_signatures: true,
+        require_fully_signed: false,
+        allow_non_igra_lock_script_for_testing: options.allow_non_igra_lock_script_for_testing,
+    };
+    let report = match kind {
+        IgraTxKind::Exit => verify_unsigned_exit(manifest, &output_hex, verify_options)
+            .wrap_err("signed PST failed IGRA exit verification")?,
+        IgraTxKind::Entry => verify_unsigned_entry(manifest, &output_hex, verify_options)
+            .wrap_err("signed PST failed IGRA entry verification")?,
+    };
 
     Ok(SignExitOutput {
         wallet_hex: output_hex,
@@ -1352,24 +1553,16 @@ fn validate_build_input(
     input: &BuildExitInput,
     allow_non_igra_lock_script_for_testing: bool,
 ) -> Result<()> {
+    if input.entry.is_some() {
+        bail!("this input describes an IGRA entry; use the IGRA entry commands");
+    }
     if input.locking_utxos.is_empty() {
         bail!("at least one KAS locking UTXO is required");
     }
     if input.exits.is_empty() {
         bail!("at least one exit is required");
     }
-    if input.multisig.minimum_signatures == 0 {
-        bail!("minimum_signatures must be greater than zero");
-    }
-    if input.multisig.extended_public_keys.is_empty() {
-        bail!("at least one extended public key is required");
-    }
-    if input.multisig.minimum_signatures as usize > input.multisig.extended_public_keys.len() {
-        bail!("minimum_signatures cannot exceed extended_public_keys length");
-    }
-    if has_duplicates(&input.multisig.extended_public_keys) {
-        bail!("extended_public_keys contains duplicates");
-    }
+    validate_multisig_spec(&input.multisig)?;
 
     let locking_script = kas_locking_script()?;
     for (index, utxo) in input.locking_utxos.iter().enumerate() {
@@ -1432,6 +1625,280 @@ fn validate_build_input(
     }
     validate_amount_kas_field(input.fee_kas.as_deref(), input.fee_sompi, "fee_kas")?;
 
+    Ok(())
+}
+
+fn validate_multisig_spec(multisig: &MultisigSpec) -> Result<()> {
+    if multisig.minimum_signatures == 0 {
+        bail!("minimum_signatures must be greater than zero");
+    }
+    if multisig.extended_public_keys.is_empty() {
+        bail!("at least one extended public key is required");
+    }
+    if multisig.minimum_signatures as usize > multisig.extended_public_keys.len() {
+        bail!("minimum_signatures cannot exceed extended_public_keys length");
+    }
+    if has_duplicates(&multisig.extended_public_keys) {
+        bail!("extended_public_keys contains duplicates");
+    }
+    Ok(())
+}
+
+/// Validate an entry build input. `input.multisig.extended_public_keys` must already be sorted.
+///
+/// Rules: one source address of the multisig key tree (all UTXOs share one derivation path, and
+/// each UTXO script must equal the script derived for that path); the source is never the IGRA
+/// KAS locking script; change returns to the source; the recipient is a 20-byte L2 address; the
+/// entry amount is at least `IGRA_ENTRY_MINIMUM_SOMPI`.
+fn validate_build_entry_input(input: &BuildExitInput) -> Result<()> {
+    let entry = input.entry.as_ref().ok_or_else(|| eyre!("an entry request is required"))?;
+    if !input.exits.is_empty() {
+        bail!("entry transactions cannot carry exits");
+    }
+    if input.locking_utxos.is_empty() {
+        bail!("at least one KAS UTXO is required");
+    }
+    validate_multisig_spec(&input.multisig)?;
+    if input.multisig.extended_public_keys.len() < 2 {
+        bail!("the entry source must be a multisig address of the configured key tree");
+    }
+
+    let source_path = input.locking_utxos[0].derivation_path.clone();
+    validate_multisig_tree_derivation_path(
+        &source_path,
+        "locking_utxos[0].derivation_path",
+        input.multisig.extended_public_keys.len(),
+    )?;
+    let source = multisig_script_public_key_for_path(&input.multisig, &source_path)?;
+    if source.version() == 0 && source.script() == kas_locking_script()?.as_slice() {
+        bail!(
+            "the entry source cannot spend the IGRA KAS locking script; an entry must deposit KAS from outside the bridge"
+        );
+    }
+
+    for (index, utxo) in input.locking_utxos.iter().enumerate() {
+        if utxo.amount_sompi == 0 {
+            bail!("locking_utxos[{index}].amount_sompi must be greater than zero");
+        }
+        validate_amount_kas_field(
+            utxo.amount_kas.as_deref(),
+            utxo.amount_sompi,
+            &format!("locking_utxos[{index}].amount_kas"),
+        )?;
+        if utxo.derivation_path != source_path {
+            bail!(
+                "locking_utxos[{index}].derivation_path {} differs from {source_path}; an entry spends a single source address",
+                utxo.derivation_path
+            );
+        }
+        let script = decode_fixed_hex(&utxo.script_public_key.script, "locking UTXO script")?;
+        if utxo.script_public_key.version != source.version()
+            || script.as_slice() != source.script()
+        {
+            bail!(
+                "locking_utxos[{index}].script_public_key does not match the multisig address at {source_path}"
+            );
+        }
+        parse_transaction_id(&utxo.transaction_id)?;
+    }
+
+    parse_entry_recipient(&entry.recipient)?;
+    if entry.amount_sompi < IGRA_ENTRY_MINIMUM_SOMPI {
+        bail!(
+            "entry.amount_sompi must be at least {IGRA_ENTRY_MINIMUM_SOMPI} sompi (1 KAS), got {}",
+            entry.amount_sompi
+        );
+    }
+    validate_amount_kas_field(entry.amount_kas.as_deref(), entry.amount_sompi, "entry.amount_kas")?;
+
+    if let Some(change) = input.change.as_ref() {
+        if change.amount_sompi == 0 {
+            bail!("change.amount_sompi must be greater than zero");
+        }
+        validate_amount_kas_field(
+            change.amount_kas.as_deref(),
+            change.amount_sompi,
+            "change.amount_kas",
+        )?;
+        if change.derivation_path != source_path {
+            bail!(
+                "change must return to the entry source address: change.derivation_path {} != {source_path}",
+                change.derivation_path
+            );
+        }
+    }
+    validate_amount_kas_field(input.fee_kas.as_deref(), input.fee_sompi, "fee_kas")?;
+
+    Ok(())
+}
+
+/// Accept any non-hardened kaspawallet multisig path `m/<cosigner>/<keychain>/<index>` whose
+/// cosigner index is within the key set and whose keychain is receive (0) or change (1).
+fn validate_multisig_tree_derivation_path(path: &str, field: &str, key_count: usize) -> Result<()> {
+    let parsed = path
+        .parse::<KaspaDerivationPath>()
+        .wrap_err_with(|| format!("{field} is not a valid Kaspa derivation path"))?;
+    let children = parsed.as_ref();
+    if children.len() != 3 {
+        bail!(
+            "{field} must use the kaspawallet multisig path shape m/<cosigner>/<keychain>/<index>"
+        );
+    }
+    if children.iter().copied().any(is_hardened) {
+        bail!("{field} must use non-hardened kaspawallet child indexes");
+    }
+    if children[0].index() as usize >= key_count {
+        bail!(
+            "{field} cosigner index {} is out of range for {key_count} keys",
+            children[0].index()
+        );
+    }
+    if children[1].index() > 1 {
+        bail!("{field} keychain must be 0 (receive) or 1 (change)");
+    }
+    Ok(())
+}
+
+fn multisig_script_public_key_for_path(
+    multisig: &MultisigSpec,
+    derivation_path: &str,
+) -> Result<ScriptPublicKey> {
+    Ok(pay_to_script_hash_script(&multisig_redeem_script_for_path(multisig, derivation_path)?))
+}
+
+fn multisig_address_for_path(
+    multisig: &MultisigSpec,
+    derivation_path: &str,
+    network_prefix: KaspaAddressPrefix,
+) -> Result<String> {
+    let script_public_key = multisig_script_public_key_for_path(multisig, derivation_path)?;
+    Ok(extract_script_pub_key_address(&script_public_key, network_prefix)
+        .wrap_err("failed to derive multisig address from derivation_path")?
+        .to_string())
+}
+
+fn parse_entry_recipient(value: &str) -> Result<alloy_primitives::Address> {
+    let value = value.trim();
+    let digits = value
+        .strip_prefix("0x")
+        .ok_or_else(|| eyre!("entry.recipient must be a 0x-prefixed 20-byte address"))?;
+    if digits.len() != IGRA_ENTRY_RECIPIENT_LEN * 2 {
+        bail!("entry.recipient must be exactly 20 bytes");
+    }
+    let mixed_case = digits.chars().any(|c| c.is_ascii_uppercase())
+        && digits.chars().any(|c| c.is_ascii_lowercase());
+    if mixed_case {
+        alloy_primitives::Address::parse_checksummed(value, None)
+            .map_err(|_| eyre!("entry.recipient {value} has an invalid EIP-55 checksum"))
+    } else {
+        alloy_primitives::Address::from_str(value)
+            .map_err(|err| eyre!("entry.recipient {value} is not a valid address: {err}"))
+    }
+}
+
+/// Entry L2Data: 20-byte recipient followed by the amount as u64 little-endian sompi.
+fn entry_l2data(entry: &EntryRequest) -> Result<Vec<u8>> {
+    let recipient = parse_entry_recipient(&entry.recipient)?;
+    let mut l2data = Vec::with_capacity(IGRA_ENTRY_L2DATA_LEN);
+    l2data.extend_from_slice(recipient.as_slice());
+    l2data.extend_from_slice(&entry.amount_sompi.to_le_bytes());
+    Ok(l2data)
+}
+
+fn verify_entry_payload(payload: &[u8], entry: &EntryRequest) -> Result<u32> {
+    let l2data = entry_l2data(entry)?;
+    let expected_len = 1 + l2data.len() + 4;
+    if payload.len() != expected_len {
+        bail!("entry payload length mismatch: expected {expected_len}, actual {}", payload.len());
+    }
+    if payload[0] != IGRA_ENTRY_PAYLOAD_HEADER {
+        bail!("entry payload header must be 0x92");
+    }
+    if payload[1..1 + l2data.len()] != l2data[..] {
+        bail!("entry payload recipient/amount does not match the manifest entry");
+    }
+    Ok(u32::from_be_bytes(payload[1 + l2data.len()..].try_into()?))
+}
+
+/// Entry outputs: the KAS locking output first (required by the protocol), then optional change
+/// back to the source multisig path.
+fn entry_transaction_outputs(
+    entry: &EntryRequest,
+    change: Option<&ChangeOutput>,
+    multisig: &MultisigSpec,
+) -> Result<Vec<KaspaTransactionOutput>> {
+    let mut outputs = vec![KaspaTransactionOutput::new(
+        entry.amount_sompi,
+        ScriptPublicKey::from_vec(0, kas_locking_script()?),
+    )];
+    if let Some(change) = change {
+        outputs.push(KaspaTransactionOutput::new(
+            change.amount_sompi,
+            multisig_script_public_key_for_path(multisig, &change.derivation_path)?,
+        ));
+    }
+    Ok(outputs)
+}
+
+fn verify_entry_outputs(tx: &KaspaTransaction, manifest: &UnsignedExitManifest) -> Result<()> {
+    let entry = manifest.entry.as_ref().ok_or_else(|| eyre!("manifest entry is missing"))?;
+    let expected_outputs =
+        entry_transaction_outputs(entry, manifest.change.as_ref(), &manifest.multisig)?;
+    if tx.outputs != expected_outputs {
+        bail!("transaction outputs do not match manifest entry");
+    }
+    verify_output_totals(tx, manifest)
+}
+
+fn validate_entry_human_readable_addresses(
+    input: &BuildExitInput,
+    network_prefix: KaspaAddressPrefix,
+) -> Result<()> {
+    for (index, utxo) in input.locking_utxos.iter().enumerate() {
+        if let Some(address) = utxo.address.as_deref() {
+            let expected = locking_utxo_address(utxo, network_prefix)?;
+            if address != expected {
+                bail!(
+                    "locking_utxos[{index}].address does not match script_public_key: {address} != {expected}"
+                );
+            }
+        }
+    }
+    if let Some(change) = input.change.as_ref()
+        && let Some(address) = change.address.as_deref()
+    {
+        let expected =
+            multisig_address_for_path(&input.multisig, &change.derivation_path, network_prefix)?;
+        if address != expected {
+            bail!(
+                "change.address does not match derivation_path/multisig: {address} != {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn enrich_entry_human_readable_fields(
+    input: &mut BuildExitInput,
+    network_prefix: KaspaAddressPrefix,
+) -> Result<()> {
+    for utxo in &mut input.locking_utxos {
+        utxo.amount_kas = Some(sompi_to_kas_string(utxo.amount_sompi));
+        utxo.address = Some(locking_utxo_address(utxo, network_prefix)?);
+    }
+    if let Some(entry) = input.entry.as_mut() {
+        entry.amount_kas = Some(sompi_to_kas_string(entry.amount_sompi));
+        entry.recipient = parse_entry_recipient(&entry.recipient)?.to_checksum(None);
+    }
+    if let Some(change) = input.change.as_mut() {
+        change.amount_kas = Some(sompi_to_kas_string(change.amount_sompi));
+        change.address = Some(multisig_address_for_path(
+            &input.multisig,
+            &change.derivation_path,
+            network_prefix,
+        )?);
+    }
+    input.fee_kas = Some(sompi_to_kas_string(input.fee_sompi));
     Ok(())
 }
 
@@ -1498,14 +1965,14 @@ fn validate_human_readable_addresses(
         }
     }
 
-    if let Some(change) = input.change.as_ref() {
-        if let Some(address) = change.address.as_deref() {
-            let expected = multisig_change_address(change, &input.multisig, network_prefix)?;
-            if address != expected {
-                bail!(
-                    "change.address does not match derivation_path/multisig: {address} != {expected}"
-                );
-            }
+    if let Some(change) = input.change.as_ref()
+        && let Some(address) = change.address.as_deref()
+    {
+        let expected = multisig_change_address(change, &input.multisig, network_prefix)?;
+        if address != expected {
+            bail!(
+                "change.address does not match derivation_path/multisig: {address} != {expected}"
+            );
         }
     }
 
@@ -1547,7 +2014,7 @@ fn verify_inputs(
     pst: &PartiallySignedTransactionProto,
     manifest: &UnsignedExitManifest,
     allow_signatures: bool,
-    allow_non_igra_lock_script_for_testing: bool,
+    input_script_policy: InputScriptPolicy,
 ) -> Result<()> {
     let locking_script = kas_locking_script()?;
 
@@ -1590,7 +2057,9 @@ fn verify_inputs(
         {
             bail!("partial input {index} prevOutput script mismatch");
         }
-        if !allow_non_igra_lock_script_for_testing && prev_spk.script != locking_script {
+        if input_script_policy == InputScriptPolicy::IgraKasLockingScript
+            && prev_spk.script != locking_script
+        {
             bail!("partial input {index} prevOutput is not the IGRA KAS locking script");
         }
         if partial_input.minimum_signatures != manifest.multisig.minimum_signatures {
@@ -1633,7 +2102,10 @@ fn verify_outputs(tx: &KaspaTransaction, manifest: &UnsignedExitManifest) -> Res
     if tx.outputs != expected_outputs {
         bail!("transaction outputs do not match manifest exits");
     }
+    verify_output_totals(tx, manifest)
+}
 
+fn verify_output_totals(tx: &KaspaTransaction, manifest: &UnsignedExitManifest) -> Result<()> {
     let input_total = manifest.locking_utxos.iter().map(|utxo| utxo.amount_sompi).sum::<u64>();
     let output_total = tx.outputs.iter().map(|output| output.value).sum::<u64>();
     if input_total != output_total.saturating_add(manifest.fee_sompi) {
@@ -1690,6 +2162,7 @@ fn build_input_from_manifest(manifest: &UnsignedExitManifest) -> BuildExitInput 
     BuildExitInput {
         locking_utxos: manifest.locking_utxos.clone(),
         exits: manifest.exits.clone(),
+        entry: manifest.entry.clone(),
         change: manifest.change.clone(),
         fee_sompi: manifest.fee_sompi,
         fee_kas: manifest.fee_kas.clone(),
@@ -1847,11 +2320,11 @@ fn compute_required_compute_budgets(
         );
         let result = vm.execute();
         let used_script_units = vm.used_script_units();
-        if let Err(err) = result {
-            if !allow_template_script_failure || used_script_units == KaspaScriptUnits(0) {
-                return Err(err)
-                    .wrap_err_with(|| format!("failed to execute input {index} signature script"));
-            }
+        if let Err(err) = result
+            && (!allow_template_script_failure || used_script_units == KaspaScriptUnits(0))
+        {
+            return Err(err)
+                .wrap_err_with(|| format!("failed to execute input {index} signature script"));
         }
         let budget = KaspaComputeBudget::checked_covering_script_units(used_script_units)
             .ok_or_else(|| eyre!("input {index} script units exceed Kaspa compute budget range"))?;
@@ -2524,7 +2997,7 @@ fn decode_wallet_hex(wallet_hex: &str) -> Result<Vec<u8>> {
 
 fn decode_fixed_hex(value: &str, field: &str) -> Result<Vec<u8>> {
     let normalized = value.trim().strip_prefix("0x").unwrap_or(value.trim());
-    if normalized.len() % 2 != 0 {
+    if !normalized.len().is_multiple_of(2) {
         bail!("{field} must have an even number of hex characters");
     }
     hex::decode(normalized).wrap_err_with(|| format!("failed to decode {field} hex"))
@@ -2840,8 +3313,7 @@ mod tests {
 
     fn canonical_multisig_receive_derivation_path(address_index: u32) -> String {
         format!(
-            "m/{}/{}/{}",
-            KASPAWALLET_CANONICAL_COSIGNER_INDEX, KASPAWALLET_EXTERNAL_KEYCHAIN, address_index
+            "m/{KASPAWALLET_CANONICAL_COSIGNER_INDEX}/{KASPAWALLET_EXTERNAL_KEYCHAIN}/{address_index}"
         )
     }
 
@@ -2868,6 +3340,7 @@ mod tests {
                 amount_sompi: 300_000_000,
                 amount_kas: None,
             }],
+            entry: None,
             change: None,
             fee_sompi: 10_000,
             fee_kas: None,
@@ -3726,5 +4199,329 @@ mod tests {
         assert!(
             err.to_string().contains("locking_utxos[0].address does not match script_public_key")
         );
+    }
+
+    const ENTRY_SOURCE_PATH: &str = "m/1/0/2";
+    const TEST_SIGNER_1_KPRV: &str = "kprv5y2qurMHCsXYqr9oKku3Ry75DcZgdraE3SFPPh1SKp4qKtr61qQeNypYTGztwUUiVauHWmjxaQXeUKHxj4QCuDG4ULpZHkvBoH9XX19ynXm";
+    const TEST_SIGNER_2_KPRV: &str = "kprv61JFuZekJ8eXzTHWXWmgK1DBYS831w4Ej3gHMnPZJ1G7hB9GS4wjW8AxEYMEMBrgCdnyt54pxmNXC5KgNegPhHLaYDVhXid5WHnNxE7Nir6";
+
+    fn entry_options() -> BuildExitOptions {
+        BuildExitOptions {
+            network: "mainnet".to_string(),
+            tx_id_prefix: "00".to_string(),
+            lane_id: "97b10000".to_string(),
+            mining_timeout: Duration::from_secs(30),
+            max_nonce: Some(1_000_000),
+            allow_non_igra_lock_script_for_testing: false,
+            allow_mass_limit_override_for_testing: false,
+        }
+    }
+
+    fn unsigned_verify_options() -> VerifyExitOptions {
+        VerifyExitOptions {
+            allow_signatures: false,
+            require_fully_signed: false,
+            allow_non_igra_lock_script_for_testing: false,
+        }
+    }
+
+    /// 10.0005 KAS at a non-canonical multisig tree path: 1 KAS entry, 9 KAS change, 0.0005 fee.
+    fn sample_entry_input() -> BuildExitInput {
+        let mut input = sample_input();
+        input.multisig.extended_public_keys.sort();
+        let source = multisig_script_public_key_for_path(&input.multisig, ENTRY_SOURCE_PATH)
+            .expect("derive entry source script");
+        input.locking_utxos[0].derivation_path = ENTRY_SOURCE_PATH.to_string();
+        input.locking_utxos[0].script_public_key =
+            ScriptPublicKeyJson { version: source.version(), script: hex::encode(source.script()) };
+        input.locking_utxos[0].amount_sompi = 1_000_050_000;
+        input.exits = Vec::new();
+        input.entry = Some(EntryRequest {
+            recipient: "0x2222222222222222222222222222222222222222".to_string(),
+            amount_sompi: 100_000_000,
+            amount_kas: None,
+        });
+        input.change = Some(ChangeOutput {
+            derivation_path: ENTRY_SOURCE_PATH.to_string(),
+            amount_sompi: 900_000_000,
+            amount_kas: None,
+            address: None,
+        });
+        input.fee_sompi = 50_000;
+        input
+    }
+
+    #[test]
+    fn entry_payload_uses_the_protocol_layout() {
+        assert_eq!(IGRA_ENTRY_PAYLOAD_HEADER, 0x92);
+        let entry = EntryRequest {
+            recipient: "0x1111111111111111111111111111111111111111".to_string(),
+            amount_sompi: 1_500_000_000,
+            amount_kas: None,
+        };
+        let payload = build_payload_with_nonce(
+            IGRA_ENTRY_PAYLOAD_HEADER,
+            &entry_l2data(&entry).expect("entry l2data"),
+            0x5d0d_0290,
+        );
+        // [0x92] [20-byte recipient] [u64 LE amount] [u32 BE nonce]
+        assert_eq!(
+            hex::encode(&payload),
+            "921111111111111111111111111111111111111111002f6859000000005d0d0290"
+        );
+        assert_eq!(verify_entry_payload(&payload, &entry).expect("payload verifies"), 0x5d0d_0290);
+
+        let inspected = inspect_exit_payload(&payload);
+        assert_eq!(
+            inspected.entry_recipient.as_deref(),
+            Some("0x1111111111111111111111111111111111111111")
+        );
+        assert_eq!(inspected.entry_amount_sompi, Some(1_500_000_000));
+        assert_eq!(inspected.nonce, Some(0x5d0d_0290));
+    }
+
+    #[test]
+    fn build_and_verify_unsigned_entry_from_a_multisig_tree_address() {
+        let input = sample_entry_input();
+        let source_script = input.locking_utxos[0].script_public_key.script.clone();
+        let output = build_unsigned_entry(input, entry_options()).expect("build unsigned entry");
+        let manifest = &output.manifest;
+
+        assert_eq!(manifest.schema, CURRENT_UNSIGNED_ENTRY_SCHEMA);
+        assert_eq!(manifest.protocol.tx_type_id, IGRA_ENTRY_TX_TYPE_ID);
+        assert_eq!(manifest.protocol.payload_header, "0x92");
+        assert!(manifest.exits.is_empty());
+        let change = manifest.change.as_ref().expect("change");
+        assert_eq!(change.address, manifest.locking_utxos[0].address, "change returns to source");
+
+        let tx = decode_wallet_transaction(&output.wallet_hex).expect("decode entry");
+        assert_eq!(tx.version, KASPA_TX_VERSION_TOCCATA);
+        assert_eq!(tx.outputs.len(), 2);
+        assert_eq!(tx.outputs[0].value, 100_000_000);
+        assert_eq!(hex::encode(tx.outputs[0].script_public_key.script()), KAS_LOCKING_SCRIPT_HEX);
+        assert_eq!(tx.outputs[1].value, 900_000_000);
+        assert_eq!(hex::encode(tx.outputs[1].script_public_key.script()), source_script);
+        assert_eq!(tx.payload.len(), 33);
+        assert_eq!(tx.payload[0], IGRA_ENTRY_PAYLOAD_HEADER);
+        assert_eq!(&tx.payload[1..21], &[0x22; 20]);
+        assert_eq!(&tx.payload[21..29], &100_000_000u64.to_le_bytes());
+        assert!(tx.id().as_bytes().starts_with(&[0x00]));
+
+        let report = verify_unsigned_entry(manifest, &output.wallet_hex, unsigned_verify_options())
+            .expect("verify unsigned entry");
+        assert_eq!(report.output_count, 2);
+        assert!(!report.fully_signed);
+
+        assert!(
+            verify_unsigned_exit(manifest, &output.wallet_hex, unsigned_verify_options()).is_err(),
+            "exit verification must refuse an entry manifest"
+        );
+    }
+
+    #[test]
+    fn entry_requires_one_source_address_and_change_back_to_it() {
+        let mut input = sample_entry_input();
+        input.change.as_mut().unwrap().derivation_path = "m/1/0/3".to_string();
+        let err = build_unsigned_entry(input, entry_options()).unwrap_err();
+        assert!(
+            err.to_string().contains("change must return to the entry source address"),
+            "{err}"
+        );
+
+        let mut input = sample_entry_input();
+        input.locking_utxos[0].derivation_path = "m/1/0/3".to_string();
+        input.change.as_mut().unwrap().derivation_path = "m/1/0/3".to_string();
+        let err = build_unsigned_entry(input, entry_options()).unwrap_err();
+        assert!(err.to_string().contains("does not match the multisig address"), "{err}");
+
+        let mut input = sample_entry_input();
+        let mut second = input.locking_utxos[0].clone();
+        second.index = 1;
+        second.derivation_path = "m/1/0/3".to_string();
+        input.locking_utxos.push(second);
+        let err = build_unsigned_entry(input, entry_options()).unwrap_err();
+        assert!(err.to_string().contains("single source address"), "{err}");
+
+        for (path, expected) in
+            [("m/1/0/2'", "non-hardened"), ("m/3/0/2", "out of range"), ("m/1/2/2", "keychain")]
+        {
+            let mut input = sample_entry_input();
+            input.locking_utxos[0].derivation_path = path.to_string();
+            let err = build_unsigned_entry(input, entry_options()).unwrap_err();
+            assert!(err.to_string().contains(expected), "path {path}: {err}");
+        }
+    }
+
+    #[test]
+    fn entry_refuses_to_spend_the_igra_kas_locking_script() {
+        let mut input = sample_entry_input();
+        input.multisig.extended_public_keys = vec![
+            "kpub2HoLSHkWgT8VxmjL7Qv2hbh5Jq9h11XmmPmy3ua2QH89iVNzv6W55ZLy4dVAV3ArUMEAFZWmdADauHTbLCGQ54HyBqgeKTjB3Mdv8kxjetC".to_string(),
+            "kpub2HsAfqNwGLzHhbbmGfAHtkgMM26VfqKsqKuCDAMAw4SMAoUx8YpoKcYq9tBCBqJXirASDtqo3iwcQtSF9d2MKCuLbuPPzTgyH8C5dMMb5Ms".to_string(),
+            "kpub2JeC9uSRRMjr2ExKPtB7UJJo134UFwg6MaToXQefhJv2tgvx4aWah7UfbGM72iF2gpxgHSUGBVu7J5a5wnnrQuAqHNusi9i35XwHfKZgmnr".to_string(),
+        ];
+        let path = canonical_multisig_receive_derivation_path(1);
+        input.locking_utxos[0].derivation_path = path.clone();
+        input.locking_utxos[0].script_public_key =
+            ScriptPublicKeyJson { version: 0, script: KAS_LOCKING_SCRIPT_HEX.to_string() };
+        input.change.as_mut().unwrap().derivation_path = path;
+        let err = build_unsigned_entry(input, entry_options()).unwrap_err();
+        assert!(err.to_string().contains("cannot spend the IGRA KAS locking script"), "{err}");
+    }
+
+    #[test]
+    fn entry_validates_recipient_and_amount() {
+        for (recipient, expected) in [
+            ("0x2222", "exactly 20 bytes"),
+            ("2222222222222222222222222222222222222222", "0x-prefixed"),
+            ("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeD", "EIP-55 checksum"),
+        ] {
+            let mut input = sample_entry_input();
+            input.entry.as_mut().unwrap().recipient = recipient.to_string();
+            let err = build_unsigned_entry(input, entry_options()).unwrap_err();
+            assert!(err.to_string().contains(expected), "recipient {recipient}: {err}");
+        }
+
+        let mut input = sample_entry_input();
+        input.entry.as_mut().unwrap().recipient =
+            "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed".to_string();
+        let output = build_unsigned_entry(input, entry_options()).expect("lowercase recipient");
+        assert_eq!(
+            output.manifest.entry.as_ref().unwrap().recipient,
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            "manifest stores the EIP-55 form"
+        );
+
+        let mut input = sample_entry_input();
+        input.entry.as_mut().unwrap().amount_sompi = IGRA_ENTRY_MINIMUM_SOMPI - 1;
+        input.change.as_mut().unwrap().amount_sompi += 1;
+        let err = build_unsigned_entry(input, entry_options()).unwrap_err();
+        assert!(err.to_string().contains("at least 100000000 sompi"), "{err}");
+
+        let mut input = sample_entry_input();
+        input.entry.as_mut().unwrap().amount_kas = Some("2".to_string());
+        let err = build_unsigned_entry(input, entry_options()).unwrap_err();
+        assert!(err.to_string().contains("entry.amount_kas does not match"), "{err}");
+
+        let mut input = sample_entry_input();
+        input.exits = sample_input().exits;
+        let err = build_unsigned_entry(input, entry_options()).unwrap_err();
+        assert!(err.to_string().contains("cannot carry exits"), "{err}");
+
+        let mut options = entry_options();
+        options.allow_non_igra_lock_script_for_testing = true;
+        assert!(build_unsigned_entry(sample_entry_input(), options).is_err());
+    }
+
+    #[test]
+    fn verify_entry_rejects_a_tampered_manifest_or_an_exit_manifest() {
+        let output = build_unsigned_entry(sample_entry_input(), entry_options()).expect("build");
+
+        let mut manifest = output.manifest.clone();
+        manifest.entry.as_mut().unwrap().recipient =
+            "0x3333333333333333333333333333333333333333".to_string();
+        let err = verify_unsigned_entry(&manifest, &output.wallet_hex, unsigned_verify_options())
+            .unwrap_err();
+        assert!(err.to_string().contains("payload"), "{err}");
+
+        let mut manifest = output.manifest.clone();
+        let entry = manifest.entry.as_mut().unwrap();
+        entry.amount_sompi = 200_000_000;
+        entry.amount_kas = None;
+        assert!(
+            verify_unsigned_entry(&manifest, &output.wallet_hex, unsigned_verify_options())
+                .is_err()
+        );
+
+        let mut manifest = output.manifest.clone();
+        manifest.change.as_mut().unwrap().derivation_path = "m/1/0/3".to_string();
+        manifest.change.as_mut().unwrap().address = None;
+        assert!(
+            verify_unsigned_entry(&manifest, &output.wallet_hex, unsigned_verify_options())
+                .is_err()
+        );
+
+        let mut manifest = output.manifest.clone();
+        manifest.protocol.payload_header = "0x93".to_string();
+        assert!(
+            verify_unsigned_entry(&manifest, &output.wallet_hex, unsigned_verify_options())
+                .is_err()
+        );
+
+        let exit = build_unsigned_exit(
+            sample_input(),
+            BuildExitOptions {
+                network: "mainnet".to_string(),
+                tx_id_prefix: "00".to_string(),
+                lane_id: "97b10000".to_string(),
+                mining_timeout: Duration::from_secs(30),
+                max_nonce: Some(1_000_000),
+                allow_non_igra_lock_script_for_testing: false,
+                allow_mass_limit_override_for_testing: false,
+            },
+        )
+        .expect("build exit");
+        assert!(
+            verify_unsigned_entry(&exit.manifest, &exit.wallet_hex, unsigned_verify_options())
+                .is_err(),
+            "entry verification must refuse an exit manifest"
+        );
+    }
+
+    #[test]
+    fn sign_entry_adds_valid_signatures_on_a_non_canonical_tree_path() {
+        let output = build_unsigned_entry(sample_entry_input(), entry_options()).expect("build");
+
+        let err = sign_exit_wallet_transaction(
+            &output.manifest,
+            &output.wallet_hex,
+            SignExitOptions {
+                master_private_keys: vec![TEST_SIGNER_1_KPRV.to_string()],
+                ..SignExitOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sign-entry"), "{err}");
+
+        let signed_1 = sign_entry_wallet_transaction(
+            &output.manifest,
+            &output.wallet_hex,
+            SignExitOptions {
+                master_private_keys: vec![TEST_SIGNER_1_KPRV.to_string()],
+                ..SignExitOptions::default()
+            },
+        )
+        .expect("sign first key");
+        assert_eq!(signed_1.signed_pairs_added, 1);
+        assert_eq!(signed_1.signed_inputs, 1);
+        assert!(!signed_1.fully_signed);
+        assert_eq!(signed_1.kaspa_tx_id, output.manifest.protocol.kaspa_tx_id);
+
+        let signed_2 = sign_entry_wallet_transaction(
+            &output.manifest,
+            &signed_1.wallet_hex,
+            SignExitOptions {
+                master_private_keys: vec![TEST_SIGNER_2_KPRV.to_string()],
+                ..SignExitOptions::default()
+            },
+        )
+        .expect("sign second key");
+        assert!(signed_2.fully_signed);
+
+        verify_unsigned_entry(
+            &output.manifest,
+            &signed_2.wallet_hex,
+            VerifyExitOptions {
+                allow_signatures: true,
+                require_fully_signed: true,
+                allow_non_igra_lock_script_for_testing: false,
+            },
+        )
+        .expect("fully signed entry verifies its scripts");
+
+        let materialized =
+            materialize_signed_wallet_transaction(&output.manifest, &signed_2.wallet_hex)
+                .expect("materialize signed entry");
+        assert_eq!(materialized.id().to_string(), output.manifest.protocol.kaspa_tx_id);
     }
 }

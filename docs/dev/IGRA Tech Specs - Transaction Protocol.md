@@ -208,7 +208,7 @@ This is Kaspa script-hash locking: the output commits to the `BLAKE2b` hash of t
 
 **TxTypeId:** b0011
 
-**Purpose:** Unlock KAS to one or more recepients on L1 to react on one or more iKAS burning transactions on L1.
+**Purpose:** Unlock KAS to one or more recipients on L1 to react on one or more iKAS burning transactions on L1.
 
 See [IGRA Design Doc - Exit Transaction]() for more details.
 

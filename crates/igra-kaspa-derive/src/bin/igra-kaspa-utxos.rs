@@ -1,3 +1,9 @@
+//! Developer tool: list the UTXOs of a Kaspa address over gRPC, as JSON.
+//!
+//! It prints its output directly to stdout/stderr.
+
+#![allow(clippy::disallowed_macros)]
+
 use clap::Parser;
 use eyre::{Context, Result};
 use kaspa_addresses::Address as KaspaAddress;

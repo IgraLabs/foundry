@@ -13,9 +13,9 @@ macro_rules! repl_test {
         #[allow(unused_mut)]
         fn $name() {
             if std::env::var("FOUNDRY_RUN_CHISEL_REPL_TESTS").is_err() {
-                eprintln!(
-                    "skipping chisel REPL test {} (set FOUNDRY_RUN_CHISEL_REPL_TESTS=1 to enable)",
-                    stringify!($name)
+                let _ = ::std::io::Write::write_fmt(
+                    &mut ::std::io::stderr(),
+                    format_args!("skipping chisel REPL test {} (set FOUNDRY_RUN_CHISEL_REPL_TESTS=1 to enable)\n", stringify!($name)),
                 );
                 return;
             }

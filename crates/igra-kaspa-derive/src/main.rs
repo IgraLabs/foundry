@@ -1,12 +1,17 @@
+//! Developer tool: derive a Kaspa deposit address from a mnemonic and optional BIP39 passphrase.
+//!
+//! It prints its output directly to stdout/stderr.
+
+#![allow(clippy::disallowed_macros)]
+
 use clap::Parser;
 use kaspa_addresses::{
     Address as KaspaAddress, Prefix as KaspaAddressPrefix, Version as KaspaAddressVersion,
 };
-use kaspa_bip32::secp256k1::SecretKey as KaspaSecretKey;
 use kaspa_bip32::{
     ChildNumber as KaspaChildNumber, DerivationPath as KaspaDerivationPath,
     ExtendedPrivateKey as KaspaExtendedPrivateKey, Language as KaspaLanguage,
-    Mnemonic as KaspaMnemonic,
+    Mnemonic as KaspaMnemonic, secp256k1::SecretKey as KaspaSecretKey,
 };
 
 #[derive(Debug, Parser)]
@@ -20,11 +25,11 @@ struct Args {
     #[arg(long, env = "KASPA_MNEMONIC_PASSPHRASE", hide_env_values = true, default_value = "")]
     mnemonic_passphrase: String,
 
-    /// Derivation path. If omitted, uses m/44'/111111'/0'/0/<index>.
+    /// Derivation path. If omitted, uses `m/44'/111111'/0'/0/<index>`.
     #[arg(long, env = "KASPA_MNEMONIC_DERIVATION_PATH")]
     derivation_path: Option<String>,
 
-    /// Address index when using default derivation scheme (m/44'/111111'/0'/0/<index>).
+    /// Address index when using default derivation scheme (`m/44'/111111'/0'/0/<index>`).
     #[arg(long, env = "KASPA_MNEMONIC_INDEX", default_value_t = 0)]
     index: u32,
 

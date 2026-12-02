@@ -660,7 +660,10 @@ async fn can_remove_pool_transactions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn flaky_test_reorg() {
     if std::env::var("FOUNDRY_RUN_FLAKY_TESTS").is_err() {
-        eprintln!("skipping flaky_test_reorg (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)");
+        let _ = ::std::io::Write::write_fmt(
+            &mut ::std::io::stderr(),
+            format_args!("skipping flaky_test_reorg (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)\n"),
+        );
         return;
     }
 

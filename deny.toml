@@ -69,6 +69,10 @@ exceptions = [
     { allow = ["CC0-1.0"], name = "aurora-engine-modexp" },
     # Rendered mdBook HTML source code includes attribution as required by CC-BY-4.0
     { allow = ["CC-BY-4.0", "MIT"], name = "font-awesome-as-a-crate" },
+    # LGPL-3.0-only, pulled in by rusty-kaspa (`kaspa-math`), which the IGRA Kaspa exit/entry
+    # commands depend on. Review before distributing statically linked release binaries.
+    { allow = ["LGPL-3.0-only"], name = "malachite-base" },
+    { allow = ["LGPL-3.0-only"], name = "malachite-nz" },
 ]
 # copyleft = "deny"
 
@@ -108,4 +112,6 @@ allow-git = [
     "https://github.com/tempoxyz/tempo",
     # Transitive dependency of Tempo
     "https://github.com/paradigmxyz/reth",
+    # Kaspa consensus, RPC and wallet crates used by the IGRA Kaspa exit/entry commands
+    "https://github.com/kaspanet/rusty-kaspa",
 ]

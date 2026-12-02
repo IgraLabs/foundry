@@ -391,8 +391,8 @@ impl<N: Network> ProviderBuilder<N> {
                 CurlTransport::new(url).with_headers(headers).with_jwt(jwt),
                 igra_enabled,
             )
-            .with_transport_config(igra_transport_config.clone())
-            .try_with_store_config(igra_store_config.clone())
+            .with_transport_config(igra_transport_config)
+            .try_with_store_config(igra_store_config)
             .map_err(|err| eyre::eyre!("failed to initialize IGRA store: {err}"))?;
             let client = ClientBuilder::default().layer(retry_layer).transport(transport, is_local);
 
@@ -474,8 +474,8 @@ impl<N: Network> ProviderBuilder<N> {
                 CurlTransport::new(url).with_headers(headers).with_jwt(jwt),
                 igra_enabled,
             )
-            .with_transport_config(igra_transport_config.clone())
-            .try_with_store_config(igra_store_config.clone())
+            .with_transport_config(igra_transport_config)
+            .try_with_store_config(igra_store_config)
             .map_err(|err| eyre::eyre!("failed to initialize IGRA store: {err}"))?;
             let client = ClientBuilder::default().layer(retry_layer).transport(transport, is_local);
 

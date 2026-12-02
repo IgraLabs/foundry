@@ -16,6 +16,15 @@ env:
   RUST_BACKTRACE: full
   RUSTC_WRAPPER: "sccache"
 
+# Runners: GitHub-hosted `ubuntu-latest` (free for public repositories). Upstream Foundry uses paid
+# Depot runners, which this fork does not have, so jobs on `depot-*` labels never started.
+#
+# Nightly: pinned to `nightly-2026-02-11`, the date of the fork's last upstream sync (5d5cf29b9),
+# so lints and rustfmt changes from newer nightlies don't fail CI on unchanged upstream code. Bump
+# it together with upstream syncs.
+#
+# protoc: required by the rusty-kaspa gRPC crates (`kaspa-grpc-core` build script).
+
 jobs:
   test:
     uses: ./.github/workflows/test.yml
@@ -34,14 +43,18 @@ jobs:
     secrets: inherit
 
   doctest:
-    runs-on: depot-ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: Install protoc
+        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
         with:
           toolchain: stable
@@ -51,7 +64,7 @@ jobs:
       - run: cargo test --workspace --doc
 
   typos:
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
@@ -62,7 +75,7 @@ jobs:
       - uses: crate-ci/typos@78bc6fb2c0d734235d57a2d6b9de923cc325ebdd # v1
 
   shellcheck:
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -75,17 +88,21 @@ jobs:
         run: ./.github/scripts/shellcheck.sh
 
   clippy:
-    runs-on: depot-ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: Install protoc
+        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-02-11
           components: clippy
       - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878 # v1
       - uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
@@ -95,7 +112,7 @@ jobs:
           RUSTFLAGS: -Dwarnings
 
   rustfmt:
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
@@ -105,19 +122,23 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-02-11
           components: rustfmt
       - run: cargo fmt --all --check
 
   forge-fmt:
-    runs-on: depot-ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: Install protoc
+        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
         with:
           toolchain: stable
@@ -129,14 +150,18 @@ jobs:
         run: ./.github/scripts/format.sh --check
 
   crate-checks:
-    runs-on: depot-ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: Install protoc
+        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
         with:
           toolchain: stable
@@ -148,10 +173,64 @@ jobs:
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - run: cargo hack check
 
+  # Blocking: bans, licenses and sources (policy in deny.toml).
   deny:
-    uses: tempoxyz/ci/.github/workflows/deny.yml@268b3ce142717ff86c58fbbcc3abc3f109f0fb8d # main
+    name: deny / cargo deny check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      # cargo deny only reads metadata; there is no sccache in this job.
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@1e67dedb5e3c590e1c9d9272ace46ef689da250d # v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --all-features check bans licenses sources
+
+  # Informational: dependency security advisories need triage and upgrades in their own PRs, so
+  # they are reported as a warning annotation instead of blocking unrelated changes.
+  deny-advisories:
+    name: deny / advisories (informational)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@1e67dedb5e3c590e1c9d9272ace46ef689da250d # v2
+        with:
+          tool: cargo-deny
+      - name: cargo deny check advisories
+        shell: bash
+        run: |
+          set +e
+          cargo deny --color never --all-features check advisories > advisories.log 2>&1
+          status=$?
+          set -e
+          cat advisories.log
+          count=$(grep -c '^error\[' advisories.log || true)
+          if [ "$status" -ne 0 ] && [ "$count" -eq 0 ]; then
+            echo "::error::cargo deny did not run cleanly (exit $status); see this job's log"
+            exit 1
+          fi
+          if [ "$count" -gt 0 ]; then
+            echo "::warning title=cargo deny advisories::${count} dependency advisories need triage; see this job's log"
+          fi
 
   codeql:
     name: analyze (${{ matrix.language }})

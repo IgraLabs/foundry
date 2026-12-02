@@ -595,6 +595,7 @@ impl IgraStore {
         Ok(can_acquire)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_acquire_sender_lock_and_classify_once(
         &self,
         conn: &mut Connection,

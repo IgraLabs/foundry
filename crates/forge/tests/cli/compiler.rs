@@ -1,7 +1,6 @@
 //! Tests for the `forge compiler` command.
 
-use foundry_test_utils::snapbox::IntoData;
-use foundry_test_utils::util::OutputExt;
+use foundry_test_utils::{snapbox::IntoData, util::OutputExt};
 
 const MISSING_VYPER_COMPILERS_ERR: &str =
     "Found Vyper sources, but no compiler versions are available for it";

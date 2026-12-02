@@ -5,8 +5,11 @@ use foundry_test_utils::util::ExtTester;
 
 fn skip_unless_ext_enabled(test_name: &str) -> bool {
     if std::env::var("FOUNDRY_RUN_EXT_INTEGRATION_TESTS").is_err() {
-        eprintln!(
-            "skipping external integration test {test_name} (set FOUNDRY_RUN_EXT_INTEGRATION_TESTS=1 to enable)"
+        let _ = ::std::io::Write::write_fmt(
+            &mut ::std::io::stderr(),
+            format_args!(
+                "skipping external integration test {test_name} (set FOUNDRY_RUN_EXT_INTEGRATION_TESTS=1 to enable)\n"
+            ),
         );
         return true;
     }

@@ -17,9 +17,9 @@ macro_rules! forgetest {
             if stringify!($test).starts_with("flaky_")
                 && std::env::var("FOUNDRY_RUN_FLAKY_TESTS").is_err()
             {
-                eprintln!(
-                    "skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)",
-                    stringify!($test)
+                let _ = ::std::io::Write::write_fmt(
+                    &mut ::std::io::stderr(),
+                    format_args!("skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)\n", stringify!($test)),
                 );
                 return;
             }
@@ -42,9 +42,9 @@ macro_rules! forgetest_async {
             if stringify!($test).starts_with("flaky_")
                 && std::env::var("FOUNDRY_RUN_FLAKY_TESTS").is_err()
             {
-                eprintln!(
-                    "skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)",
-                    stringify!($test)
+                let _ = ::std::io::Write::write_fmt(
+                    &mut ::std::io::stderr(),
+                    format_args!("skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)\n", stringify!($test)),
                 );
                 return;
             }
@@ -68,9 +68,9 @@ macro_rules! casttest {
             if stringify!($test).starts_with("flaky_")
                 && std::env::var("FOUNDRY_RUN_FLAKY_TESTS").is_err()
             {
-                eprintln!(
-                    "skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)",
-                    stringify!($test)
+                let _ = ::std::io::Write::write_fmt(
+                    &mut ::std::io::stderr(),
+                    format_args!("skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)\n", stringify!($test)),
                 );
                 return;
             }
@@ -86,9 +86,9 @@ macro_rules! casttest {
             if stringify!($test).starts_with("flaky_")
                 && std::env::var("FOUNDRY_RUN_FLAKY_TESTS").is_err()
             {
-                eprintln!(
-                    "skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)",
-                    stringify!($test)
+                let _ = ::std::io::Write::write_fmt(
+                    &mut ::std::io::stderr(),
+                    format_args!("skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)\n", stringify!($test)),
                 );
                 return;
             }
@@ -112,9 +112,9 @@ macro_rules! forgetest_init {
             if stringify!($test).starts_with("flaky_")
                 && std::env::var("FOUNDRY_RUN_FLAKY_TESTS").is_err()
             {
-                eprintln!(
-                    "skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)",
-                    stringify!($test)
+                let _ = ::std::io::Write::write_fmt(
+                    &mut ::std::io::stderr(),
+                    format_args!("skipping flaky test {} (set FOUNDRY_RUN_FLAKY_TESTS=1 to enable)\n", stringify!($test)),
                 );
                 return;
             }

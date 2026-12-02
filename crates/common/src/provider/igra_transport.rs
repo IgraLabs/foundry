@@ -19,11 +19,10 @@ use foundry_config::{Config, IgraKaspaWalletConfig};
 use kaspa_addresses::{
     Address as KaspaAddress, Prefix as KaspaAddressPrefix, Version as KaspaAddressVersion,
 };
-use kaspa_bip32::secp256k1::SecretKey as KaspaSecretKey;
 use kaspa_bip32::{
     ChildNumber as KaspaChildNumber, DerivationPath as KaspaDerivationPath,
     ExtendedPrivateKey as KaspaExtendedPrivateKey, Language as KaspaLanguage,
-    Mnemonic as KaspaMnemonic,
+    Mnemonic as KaspaMnemonic, secp256k1::SecretKey as KaspaSecretKey,
 };
 use kaspa_consensus_core::{
     config::params::Params as KaspaParams,
@@ -198,7 +197,8 @@ impl IgraPayloadSubmitter for InProcessKaspaPayloadSubmitter {
                 .load_utxos(&mut client, rpc_url, network, &source_address, force_refresh)
                 .await?;
 
-            // Allow one forced refresh pass in case the cache is stale or the node just finished syncing.
+            // Allow one forced refresh pass in case the cache is stale or the node just finished
+            // syncing.
             if utxos.is_empty() {
                 if !force_refresh {
                     continue;
@@ -650,7 +650,8 @@ impl<T> IgraTransport<T> {
         };
         let raw_tx = Self::raw_tx_bytes(request)?;
         // Validate tx type up-front so we can fail before doing any expensive Kaspa work.
-        // We no longer embed the tx type in the payload (kaswallet format is payload == raw_l2_tx || nonce_le_u64).
+        // We no longer embed the tx type in the payload (kaswallet format is payload == raw_l2_tx
+        // || nonce_le_u64).
         let _tx_type_nibble = Self::raw_tx_type(request)?
             .tx_type_nibble()
             .ok_or_else(|| "unsupported tx type for IGRA payload header".to_string())?;
@@ -764,26 +765,25 @@ impl<T> IgraTransport<T> {
         // `forge script --broadcast` flows work without requiring extra flags, we clamp the
         // priority-fee estimator upward by responding to `eth_maxPriorityFeePerGas` with the value
         // returned by `eth_gasPrice` when IGRA mode is enabled.
-        if self.enabled {
-            if let Some(single) = request.as_single() {
-                if single.method() == "eth_maxPriorityFeePerGas" {
-                    let id = single.id().clone();
-                    let req = match Request::new("eth_gasPrice", id, ()).serialize() {
-                        Ok(req) => req,
-                        Err(err) => {
-                            return Box::pin(async move {
-                                Err(Self::reject_error(&format!(
-                                    "IGRA fee override error: failed to build eth_gasPrice request: {err}"
-                                )))
-                            });
-                        }
-                    };
-
-                    let pkt = RequestPacket::Single(req);
-                    let mut inner = self.inner.clone();
-                    return Box::pin(async move { inner.call(pkt).await });
+        if self.enabled
+            && let Some(single) = request.as_single()
+            && single.method() == "eth_maxPriorityFeePerGas"
+        {
+            let id = single.id().clone();
+            let req = match Request::new("eth_gasPrice", id, ()).serialize() {
+                Ok(req) => req,
+                Err(err) => {
+                    return Box::pin(async move {
+                        Err(Self::reject_error(&format!(
+                            "IGRA fee override error: failed to build eth_gasPrice request: {err}"
+                        )))
+                    });
                 }
-            }
+            };
+
+            let pkt = RequestPacket::Single(req);
+            let mut inner = self.inner.clone();
+            return Box::pin(async move { inner.call(pkt).await });
         }
 
         if let Some(reason) = self.rejection_reason(&request) {
@@ -1133,10 +1133,13 @@ fn build_igra_l2data(
             Err("IGRA config error: `payload_compression=zlib` is not implemented; use `none`"
                 .to_string())
         }
-        _ => Err(format!("IGRA config error: `payload_compression` is invalid (supported: none)")),
+        _ => {
+            Err("IGRA config error: `payload_compression` is invalid (supported: none)".to_string())
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mine_and_build_signed_payload_transaction(
     private_key: &[u8; 32],
     source_address: &KaspaAddress,
@@ -1208,7 +1211,7 @@ fn mine_and_build_signed_payload_transaction(
     let script_public_key = pay_to_address_script(source_address);
     let inputs = selected
         .iter()
-        .map(|entry| KaspaTransactionInput::new(entry.outpoint.clone().into(), Vec::new(), 0, 1))
+        .map(|entry| KaspaTransactionInput::new(entry.outpoint.into(), Vec::new(), 0, 1))
         .collect::<Vec<_>>();
     let outputs = vec![KaspaTransactionOutput::new(output_value, script_public_key)];
 
@@ -1396,11 +1399,13 @@ mod tests {
     use kaspa_consensus_core::tx::{ScriptPublicKey, TransactionId};
     use kaspa_rpc_core::{RpcTransactionOutpoint, RpcUtxoEntry, RpcUtxosByAddressesEntry};
     use serde_json::value::RawValue;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
     };
-    use std::time::Duration;
     use tower::Service;
 
     #[test]
@@ -1440,6 +1445,7 @@ mod tests {
 
     #[test]
     #[ignore = "development helper: prints derived Kaspa addresses for candidate derivation schemes"]
+    #[allow(clippy::disallowed_macros)]
     fn probe_kaspa_mnemonic_derivation_candidates() {
         let mnemonic = "test test test test test test test test test test test junk";
         let expected = "kaspatest:qzf364tlnl7ja0w65ydu0m5l70pur2hcm3l3ahkmhs660zcyf7cvuf6uznufr";
@@ -1466,8 +1472,8 @@ mod tests {
             println!("{name}: {address}{}", if address == expected { "  <== MATCH" } else { "" });
         }
 
-        // Some CLIs display a 4-byte account id/fingerprint that might also be used as the account index.
-        // The sample CLI output shows `[1a1f47ce]`.
+        // Some CLIs display a 4-byte account id/fingerprint that might also be used as the account
+        // index. The sample CLI output shows `[1a1f47ce]`.
         let maybe_account_index = 0x1a1f_47ceu32;
         let maybe_path = format!("m/44'/111111'/{maybe_account_index}'/0/0");
         let maybe_key = resolve_mnemonic_private_key(mnemonic, None, Some(&maybe_path), 0)

@@ -626,27 +626,25 @@ impl<P: Provider<AnyNetwork>> CastTxBuilder<P, InputState> {
             let floor =
                 if self.igra_enabled { Some(self.provider.get_gas_price().await?) } else { None };
 
-            if let Some(existing) = self.tx.max_fee_per_gas {
-                if let Some(floor) = floor {
-                    if existing < floor {
-                        eyre::bail!(
-                            "IGRA requires maxFeePerGas >= eth_gasPrice ({} < {}); set --gas-price accordingly",
-                            existing,
-                            floor
-                        );
-                    }
-                }
+            if let Some(existing) = self.tx.max_fee_per_gas
+                && let Some(floor) = floor
+                && existing < floor
+            {
+                eyre::bail!(
+                    "IGRA requires maxFeePerGas >= eth_gasPrice ({} < {}); set --gas-price accordingly",
+                    existing,
+                    floor
+                );
             }
-            if let Some(existing) = self.tx.max_priority_fee_per_gas {
-                if let Some(floor) = floor {
-                    if existing < floor {
-                        eyre::bail!(
-                            "IGRA requires maxPriorityFeePerGas >= eth_gasPrice ({} < {}); set --priority-gas-price accordingly",
-                            existing,
-                            floor
-                        );
-                    }
-                }
+            if let Some(existing) = self.tx.max_priority_fee_per_gas
+                && let Some(floor) = floor
+                && existing < floor
+            {
+                eyre::bail!(
+                    "IGRA requires maxPriorityFeePerGas >= eth_gasPrice ({} < {}); set --priority-gas-price accordingly",
+                    existing,
+                    floor
+                );
             }
 
             if self.tx.max_fee_per_gas.is_none() {
@@ -663,10 +661,10 @@ impl<P: Provider<AnyNetwork>> CastTxBuilder<P, InputState> {
                     value = value.max(floor);
                 }
                 // EIP-1559 requires max_fee_per_gas >= max_priority_fee_per_gas.
-                if let Some(max_fee) = self.tx.max_fee_per_gas {
-                    if value > max_fee {
-                        self.tx.max_fee_per_gas = Some(value);
-                    }
+                if let Some(max_fee) = self.tx.max_fee_per_gas
+                    && value > max_fee
+                {
+                    self.tx.max_fee_per_gas = Some(value);
                 }
                 self.tx.max_priority_fee_per_gas = Some(value);
             }

@@ -1,3 +1,9 @@
+//! Developer tool: list UTXO counts and totals for Kaspa addresses over gRPC.
+//!
+//! It prints its output directly to stdout/stderr.
+
+#![allow(clippy::disallowed_macros)]
+
 use kaspa_addresses::Address;
 use kaspa_grpc_client::GrpcClient;
 use kaspa_rpc_core::api::rpc::RpcApi;

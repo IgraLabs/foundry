@@ -466,16 +466,12 @@ impl TestProject {
         // Many integration tests (including `cast` CLI tests) shell out to `forge`. When running
         // `cargo test -p cast`, Cargo does not build the `forge` binary by default, which would
         // cause `spawn` to fail with ENOENT. Ensure the workspace binary exists once per test run.
-        let path = self.exe_root.join(format!("../forge{}", env::consts::EXE_SUFFIX));
-        ensure_workspace_bin_built("forge", &path, &self.exe_root);
-        canonicalize(path)
+        canonicalize(workspace_bin_path("forge", &self.exe_root))
     }
 
     /// Returns the path to the cast executable.
     pub fn cast_bin(&self) -> Command {
-        let cast = self.exe_root.join(format!("../cast{}", env::consts::EXE_SUFFIX));
-        ensure_workspace_bin_built("cast", &cast, &self.exe_root);
-        let cast = canonicalize(cast);
+        let cast = canonicalize(workspace_bin_path("cast", &self.exe_root));
         let mut cmd = Command::new(cast);
         cmd.current_dir(self.inner.root());
         // disable color output for comparisons
@@ -894,43 +890,41 @@ fn canonicalize(path: impl AsRef<Path>) -> PathBuf {
         .unwrap_or_else(|_| path.as_ref().to_path_buf())
 }
 
-fn ensure_workspace_bin_built(bin: &str, expected_path: &Path, exe_root: &Path) {
-    if expected_path.exists() {
-        return;
+/// Returns the path of a workspace binary (`forge`, `cast`), building it once if it is missing.
+///
+/// The binaries live in the cargo profile directory (`<target>/debug`). The test executable lives
+/// somewhere below it: in `<target>/debug/deps` with cargo's classic layout, and deeper, under
+/// `<target>/debug/build/<pkg>/<hash>/`, with the newer build-dir layout. So search the
+/// executable's directory and its ancestors rather than assuming `<exe_root>/..`; with the newer
+/// layout that assumption made every test start its own full build in a stray target directory.
+fn workspace_bin_path(bin: &str, exe_root: &Path) -> PathBuf {
+    let file = format!("{bin}{}", env::consts::EXE_SUFFIX);
+    let find = || exe_root.ancestors().map(|dir| dir.join(&file)).find(|path| path.is_file());
+    if let Some(path) = find() {
+        return path;
     }
 
     // Avoid building multiple times concurrently when tests run in parallel.
     let _lock = ENSURE_WORKSPACE_BINS_LOCK.lock();
-    {
-        let ensured = ENSURED_WORKSPACE_BINS.lock();
-        if ensured.contains(bin) {
-            // Another test already attempted the build; check again.
-            return;
+    if !ENSURED_WORKSPACE_BINS.lock().contains(bin) {
+        // Build from the workspace root, not from the test project's CWD, into cargo's default
+        // target directory (`CARGO_TARGET_DIR` or `<workspace>/target`), which is where `find`
+        // looks.
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")));
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "-p", bin]).current_dir(workspace_root).env("CARGO_TERM_COLOR", "never");
+        test_debug!("{cmd:?}");
+        let status = cmd.status().unwrap();
+        if !status.success() {
+            panic!("failed to build workspace binary `{bin}` (status={status})");
         }
+        ENSURED_WORKSPACE_BINS.lock().insert(bin.to_string());
     }
 
-    // Derive the workspace target dir from `<target>/<profile>/deps`.
-    // `exe_root` is typically `<target>/debug/deps` during tests.
-    let target_dir = exe_root.join("../..");
-    // Run `cargo build` from the workspace root, not from the test project's CWD.
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")));
-    let mut cmd = Command::new("cargo");
-    cmd.args(["build", "-p", bin, "--target-dir"])
-        .arg(&target_dir)
-        .current_dir(workspace_root)
-        .env("CARGO_TERM_COLOR", "never");
-    test_debug!("{cmd:?}");
-    let status = cmd.status().unwrap();
-    if !status.success() {
-        panic!("failed to build workspace binary `{bin}` (status={status})");
-    }
-
-    ENSURED_WORKSPACE_BINS.lock().insert(bin.to_string());
-
-    if !expected_path.exists() {
-        panic!("workspace binary `{bin}` still missing at {:?}", expected_path);
-    }
+    find().unwrap_or_else(|| {
+        panic!("workspace binary `{bin}` not found in {exe_root:?} or its parent directories")
+    })
 }
