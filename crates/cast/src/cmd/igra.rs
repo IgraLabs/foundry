@@ -5,12 +5,16 @@ use chacha20poly1305::{
 };
 use clap::{Args, Subcommand};
 use eyre::{Result, WrapErr, bail, eyre};
-use foundry_common::igra_bundle::verify_bundle_integral;
-use foundry_common::igra_exit::{
-    BuildExitInput, BuildExitOptions, MultisigAddressInput, SignExitOptions, VerifyExitOptions,
-    broadcast_wallet_transaction, build_unsigned_exit, check_multisig_derivation_path,
-    decode_wallet_transaction, derive_multisig_address, inspect_exit_wallet_transaction,
-    sign_exit_wallet_transaction, verify_multisig_address, verify_unsigned_exit,
+use foundry_common::{
+    igra_bundle::verify_bundle_integral,
+    igra_exit::{
+        BuildExitInput, BuildExitOptions, MultisigAddressInput, SignExitOptions, VerifyExitOptions,
+        broadcast_wallet_transaction, build_unsigned_entry, build_unsigned_exit,
+        check_multisig_derivation_path, decode_wallet_transaction, derive_multisig_address,
+        inspect_exit_wallet_transaction, sign_entry_wallet_transaction,
+        sign_exit_wallet_transaction, verify_multisig_address, verify_unsigned_entry,
+        verify_unsigned_exit,
+    },
 };
 use serde::Deserialize;
 use std::{fs, path::PathBuf, time::Duration};
@@ -32,7 +36,17 @@ pub enum IgraSubcommand {
     /// Sign an IGRA exit PST with a kaspawallet keys.json, mnemonic, or multisig master kprv.
     #[command(name = "sign-exit")]
     SignExit(SignExitArgs),
-    /// Decode an IGRA exit PST hex file for offline human inspection.
+    /// Build a wallet-compatible unsigned IGRA entry that deposits KAS from a multisig address
+    /// of the same key tree into the IGRA KAS locking script.
+    #[command(name = "build-entry")]
+    BuildEntry(BuildExitArgs),
+    /// Verify an unsigned or partially signed IGRA entry transaction.
+    #[command(name = "verify-entry")]
+    VerifyEntry(VerifyExitArgs),
+    /// Sign an IGRA entry PST with a kaspawallet keys.json, mnemonic, or multisig master kprv.
+    #[command(name = "sign-entry")]
+    SignEntry(SignExitArgs),
+    /// Decode an IGRA exit or entry PST hex file for offline human inspection.
     #[command(name = "inspect-exit")]
     InspectExit(InspectExitArgs),
     /// Derive an official kaspawallet multisig address from kpubs and a path.
@@ -98,7 +112,7 @@ pub struct BuildExitArgs {
 
 #[derive(Debug, Args)]
 pub struct VerifyExitArgs {
-    /// JSON manifest produced by `cast igra build-exit`.
+    /// JSON manifest produced by `cast igra build-exit` or `cast igra build-entry`.
     #[arg(long = "manifest", value_hint = clap::ValueHint::FilePath)]
     pub manifest_json: PathBuf,
 
@@ -129,7 +143,7 @@ pub struct VerifyExitArgs {
 
 #[derive(Debug, Args)]
 pub struct SignExitArgs {
-    /// JSON manifest produced by `cast igra build-exit`.
+    /// JSON manifest produced by `cast igra build-exit` or `cast igra build-entry`.
     #[arg(long = "manifest", value_hint = clap::ValueHint::FilePath)]
     pub manifest_json: PathBuf,
 
@@ -279,9 +293,12 @@ struct GoKaspawalletEncryptedMnemonic {
 impl IgraArgs {
     pub async fn run(self) -> Result<()> {
         match self.command {
-            IgraSubcommand::BuildExit(args) => args.run(),
-            IgraSubcommand::VerifyExit(args) => args.run().await,
-            IgraSubcommand::SignExit(args) => args.run(),
+            IgraSubcommand::BuildExit(args) => args.run(IgraCliKind::Exit),
+            IgraSubcommand::VerifyExit(args) => args.run(IgraCliKind::Exit).await,
+            IgraSubcommand::SignExit(args) => args.run(IgraCliKind::Exit),
+            IgraSubcommand::BuildEntry(args) => args.run(IgraCliKind::Entry),
+            IgraSubcommand::VerifyEntry(args) => args.run(IgraCliKind::Entry).await,
+            IgraSubcommand::SignEntry(args) => args.run(IgraCliKind::Entry),
             IgraSubcommand::InspectExit(args) => args.run(),
             IgraSubcommand::DeriveMsigAddress(args) => args.run(),
             IgraSubcommand::VerifyMsigAddress(args) => args.run(),
@@ -291,8 +308,24 @@ impl IgraArgs {
     }
 }
 
+/// Which IGRA transaction a build/verify/sign subcommand handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IgraCliKind {
+    Exit,
+    Entry,
+}
+
+impl IgraCliKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Exit => "exit",
+            Self::Entry => "entry",
+        }
+    }
+}
+
 impl BuildExitArgs {
-    fn run(self) -> Result<()> {
+    fn run(self, kind: IgraCliKind) -> Result<()> {
         if !self.force {
             for path in [&self.out_json, &self.out_hex] {
                 if path.exists() {
@@ -306,18 +339,19 @@ impl BuildExitArgs {
 
         let input_json = fs::read_to_string(&self.input)?;
         let input: BuildExitInput = serde_json::from_str(&input_json)?;
-        let output = build_unsigned_exit(
-            input,
-            BuildExitOptions {
-                network: self.network,
-                tx_id_prefix: self.tx_id_prefix,
-                lane_id: self.lane_id,
-                mining_timeout: Duration::from_secs(self.mining_timeout_secs),
-                max_nonce: self.max_nonce,
-                allow_non_igra_lock_script_for_testing: self.allow_non_igra_lock_script_for_testing,
-                allow_mass_limit_override_for_testing: self.allow_mass_limit_override_for_testing,
-            },
-        )?;
+        let options = BuildExitOptions {
+            network: self.network,
+            tx_id_prefix: self.tx_id_prefix,
+            lane_id: self.lane_id,
+            mining_timeout: Duration::from_secs(self.mining_timeout_secs),
+            max_nonce: self.max_nonce,
+            allow_non_igra_lock_script_for_testing: self.allow_non_igra_lock_script_for_testing,
+            allow_mass_limit_override_for_testing: self.allow_mass_limit_override_for_testing,
+        };
+        let output = match kind {
+            IgraCliKind::Exit => build_unsigned_exit(input, options)?,
+            IgraCliKind::Entry => build_unsigned_entry(input, options)?,
+        };
 
         if let Some(parent) = self.out_json.parent().filter(|parent| !parent.as_os_str().is_empty())
         {
@@ -332,7 +366,8 @@ impl BuildExitArgs {
         fs::write(&self.out_hex, format!("{}\n", output.wallet_hex))?;
 
         foundry_common::sh_println!(
-            "built IGRA exit tx {} with nonce {}",
+            "built IGRA {} tx {} with nonce {}",
+            kind.label(),
             output.manifest.protocol.kaspa_tx_id,
             output.manifest.protocol.nonce
         )?;
@@ -343,24 +378,25 @@ impl BuildExitArgs {
 }
 
 impl VerifyExitArgs {
-    async fn run(self) -> Result<()> {
+    async fn run(self, kind: IgraCliKind) -> Result<()> {
         let manifest_json = fs::read_to_string(&self.manifest_json)?;
         let manifest = serde_json::from_str(&manifest_json)?;
         let wallet_hex = fs::read_to_string(&self.hex)?;
         let allow_signatures = self.allow_signatures || self.broadcast;
         let require_fully_signed = self.require_fully_signed || self.broadcast;
-        let report = verify_unsigned_exit(
-            &manifest,
-            &wallet_hex,
-            VerifyExitOptions {
-                allow_signatures,
-                require_fully_signed,
-                allow_non_igra_lock_script_for_testing: self.allow_non_igra_lock_script_for_testing,
-            },
-        )?;
+        let options = VerifyExitOptions {
+            allow_signatures,
+            require_fully_signed,
+            allow_non_igra_lock_script_for_testing: self.allow_non_igra_lock_script_for_testing,
+        };
+        let report = match kind {
+            IgraCliKind::Exit => verify_unsigned_exit(&manifest, &wallet_hex, options)?,
+            IgraCliKind::Entry => verify_unsigned_entry(&manifest, &wallet_hex, options)?,
+        };
 
         let mut output = serde_json::json!({
             "ok": true,
+            "kind": kind.label(),
             "kaspa_tx_id": report.kaspa_tx_id,
             "payload_nonce": report.payload_nonce,
             "inputs": report.input_count,
@@ -400,7 +436,7 @@ impl VerifyExitArgs {
 }
 
 impl SignExitArgs {
-    fn run(self) -> Result<()> {
+    fn run(self, kind: IgraCliKind) -> Result<()> {
         if self.out_hex.exists() && !self.force {
             bail!(
                 "output file already exists: {} (pass --force to overwrite)",
@@ -435,17 +471,17 @@ impl SignExitArgs {
             master_private_keys.push(kprv.trim().to_string());
         }
 
-        let output = sign_exit_wallet_transaction(
-            &manifest,
-            &wallet_hex,
-            SignExitOptions {
-                mnemonics,
-                go_kaspawallet_mnemonics,
-                master_private_keys,
-                clear_existing_signatures: self.clear_existing_signatures,
-                allow_non_igra_lock_script_for_testing: false,
-            },
-        )?;
+        let options = SignExitOptions {
+            mnemonics,
+            go_kaspawallet_mnemonics,
+            master_private_keys,
+            clear_existing_signatures: self.clear_existing_signatures,
+            allow_non_igra_lock_script_for_testing: false,
+        };
+        let output = match kind {
+            IgraCliKind::Exit => sign_exit_wallet_transaction(&manifest, &wallet_hex, options)?,
+            IgraCliKind::Entry => sign_entry_wallet_transaction(&manifest, &wallet_hex, options)?,
+        };
 
         if let Some(parent) = self.out_hex.parent().filter(|parent| !parent.as_os_str().is_empty())
         {
