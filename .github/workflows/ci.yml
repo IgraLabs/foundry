@@ -180,6 +180,9 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      # cargo deny only reads metadata; there is no sccache in this job.
+      RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@v6
         with:
@@ -200,6 +203,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@v6
         with:
@@ -213,8 +218,17 @@ jobs:
       - name: cargo deny check advisories
         shell: bash
         run: |
-          if ! cargo deny --color never --all-features check advisories 2>&1 | tee advisories.log; then
-            count=$(grep -c '^error\[' advisories.log || true)
+          set +e
+          cargo deny --color never --all-features check advisories > advisories.log 2>&1
+          status=$?
+          set -e
+          cat advisories.log
+          count=$(grep -c '^error\[' advisories.log || true)
+          if [ "$status" -ne 0 ] && [ "$count" -eq 0 ]; then
+            echo "::error::cargo deny did not run cleanly (exit $status); see this job's log"
+            exit 1
+          fi
+          if [ "$count" -gt 0 ]; then
             echo "::warning title=cargo deny advisories::${count} dependency advisories need triage; see this job's log"
           fi
 

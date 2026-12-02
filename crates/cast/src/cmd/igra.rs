@@ -207,7 +207,7 @@ pub struct DeriveMsigAddressArgs {
     #[arg(long)]
     pub network: String,
 
-    /// Official kaspawallet multisig receive path, usually m/0/0/<index>.
+    /// Official kaspawallet multisig receive path, usually `m/0/0/<index>`.
     #[arg(long)]
     pub path: String,
 

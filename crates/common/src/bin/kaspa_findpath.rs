@@ -1,4 +1,8 @@
-// Standalone developer tool: prints its output directly to stdout/stderr.
+//! Developer tool: search Kaspa BIP32 derivation paths for a mnemonic that produce an expected
+//! address.
+//!
+//! It prints its output directly to stdout/stderr.
+
 #![allow(clippy::disallowed_macros)]
 
 use kaspa_addresses::{Address, Prefix, Version};

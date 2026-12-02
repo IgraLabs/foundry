@@ -1,4 +1,7 @@
-// Standalone developer tool: prints its output directly to stdout/stderr.
+//! Developer tool: list UTXO counts and totals for Kaspa addresses over gRPC.
+//!
+//! It prints its output directly to stdout/stderr.
+
 #![allow(clippy::disallowed_macros)]
 
 use kaspa_addresses::Address;

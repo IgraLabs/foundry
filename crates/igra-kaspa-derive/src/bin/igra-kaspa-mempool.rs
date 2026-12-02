@@ -1,4 +1,7 @@
-// Standalone developer tool: prints its output directly to stdout/stderr.
+//! Developer tool: query the Kaspa mempool for a transaction id over gRPC, as JSON.
+//!
+//! It prints its output directly to stdout/stderr.
+
 #![allow(clippy::disallowed_macros)]
 
 use std::str::FromStr;
