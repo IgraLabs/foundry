@@ -49,8 +49,10 @@ jobs:
 
   test:
     name: test ${{ matrix.name }}
+    # GitHub-hosted runners (see .github/scripts/matrices.py) are smaller than the upstream Depot
+    # ones, hence the longer timeout.
     runs-on: ${{ matrix.runner_label }}
-    timeout-minutes: 60
+    timeout-minutes: 240
     permissions:
       contents: read
     needs: matrices
@@ -61,6 +63,19 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      # protoc is required by the rusty-kaspa gRPC crates.
+      - name: Free disk space and install protoc (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+          df -h /
+      - name: Install protoc (macOS)
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+      - name: Install protoc (Windows)
+        if: runner.os == 'Windows'
+        run: choco install protoc -y
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
         with:
           toolchain: stable

@@ -25,14 +25,20 @@ jobs:
   # Run flaky tests with isolation enabled
   flaky:
     name: flaky tests (isolate)
-    runs-on: depot-ubuntu-latest-16
-    timeout-minutes: 60
+    # GitHub-hosted runner and protoc: see the notes in ci.yml.
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Free disk space and install protoc
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+          df -h /
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
         with:
           toolchain: stable
