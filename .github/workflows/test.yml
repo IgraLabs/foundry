@@ -123,6 +123,11 @@ jobs:
           git config --global user.name "GitHub Actions Bot"
           git config --global user.email "<>"
           git config --global url."https://github.com/".insteadOf "git@github.com:"
+      # The CLI test helpers run `cargo build -p forge|cast` when target/debug/{forge,cast} is
+      # missing. nextest runs every test in its own process, so without this step dozens of tests
+      # start those builds at once and wait on the cargo build lock until the job times out.
+      - name: Build forge and cast for the CLI tests
+        run: cargo build -p forge -p cast
       - name: Test
         env:
           SVM_TARGET_PLATFORM: ${{ matrix.svm_target_platform }}
